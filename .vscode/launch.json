@@ -1,0 +1,21 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "调试 FFDec（停在 main）",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": ["build", "--bin", "ffdec"],
+                "cwd": "${workspaceFolder}/engine",
+                "filter": {
+                    "name": "ffdec",
+                    "kind": "bin"
+                }
+            },
+            "cwd": "${workspaceFolder}",
+            "args": [],
+            "stopOnEntry": false
+        }
+    ]
+}

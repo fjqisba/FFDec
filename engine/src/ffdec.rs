@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use crate::pe::Pe;
+use crate::disasm::{self, Architecture};
+use crate::pcode::PcodeLifter;
 
 /// 一次工作的目标参数，通过 Go 传入核心。
 #[derive(Debug)]
@@ -17,6 +19,10 @@ pub struct FFDecParams {
 pub struct FFDec {
     /// 当前工作的 PE 文件；原始字节由 Pe 独占管理。
     pub image: Option<Pe>,
+    /// 当前目标的 Capstone 引擎，直接提供原生解码和指令详情。
+    pub disassembler: Option<capstone::Capstone>,
+    /// 纯 Rust SLEIGH 前端，独立生成 P-code。
+    pub lifter: Option<PcodeLifter>,
 }
 
 impl FFDec {
@@ -30,15 +36,24 @@ impl FFDec {
         log::info!("目标文件：{}", params.binary_path.display());
         log::debug!("镜像基址：{:x?}，入口地址：{:x?}", params.image_base, params.entry_address);
         self.image = None;
+        self.disassembler = None;
+        self.lifter = None;
         let image = Pe::new(&params.binary_path).expect("PE 加载失败");
         let header = image.header().expect("PE 头部解析失败");
         let image_base = params.image_base.unwrap_or(header.image_base);
         let entry = params.entry_address.unwrap_or_else(|| image_base.checked_add(header.entry_rva as u64).expect("入口地址溢出"));
-        // 参数中的基址仅用于分析地址计算，不对文件应用重定位。
-        log::info!("架构：{}，PE{}，Machine={:#x}，分析基址={image_base:#x}，入口={entry:#x}", header.architecture(), if header.is_64 { "32+" } else { "32" }, header.machine);
-        for section in image.sections().expect("PE 区段解析失败") {
-            log::info!("区段 {}：RVA={:#x}，虚拟大小={:#x}，文件偏移={:#x}，文件大小={:#x}，属性={:#x}", section.name(), section.virtual_address, section.virtual_size, section.raw_offset, section.raw_size, section.characteristics);
-        }
+        let architecture = match header.machine {
+            0x8664 => Architecture::X64,
+            0xaa64 => Architecture::Arm64,
+            0x1c4 => Architecture::Thumb,
+            0x1c0 if entry & 1 != 0 => Architecture::Thumb,
+            0x1c0 => Architecture::Arm,
+            machine => panic!("不支持的反汇编架构：Machine={machine:#x}"),
+        };
+        self.disassembler = Some(disasm::new(architecture).expect("Capstone 初始化失败"));
+        log::info!("Capstone 解码模式：{architecture:?}");
+        self.lifter = Some(PcodeLifter::new(architecture).expect("SLEIGH 初始化失败"));
+
         self.image = Some(image);
     }
 }
