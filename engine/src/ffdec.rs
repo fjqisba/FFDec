@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 use crate::pe::Pe;
-use crate::disasm::{self, Architecture};
+use crate::disasm;
 use crate::pcode::PcodeLifter;
+use crate::PcodeFunction;
 
 /// 一次工作的目标参数，通过 Go 传入核心。
 #[derive(Debug)]
@@ -17,12 +19,14 @@ pub struct FFDecParams {
 /// FFDec 核心，统一承接工作入口。
 #[derive(Default)]
 pub struct FFDec {
-    /// 当前工作的 PE 文件；原始字节由 Pe 独占管理。
-    pub image: Option<Pe>,
+    /// 当前工作的 PE 文件，与函数共享同一对象。
+    pub image: Option<Rc<Pe>>,
     /// 当前目标的 Capstone 引擎，直接提供原生解码和指令详情。
-    pub disassembler: Option<capstone::Capstone>,
+    pub disassembler: Option<Rc<capstone::Capstone>>,
     /// 纯 Rust SLEIGH 前端，独立生成 P-code。
-    pub lifter: Option<PcodeLifter>,
+    pub lifter: Option<Rc<PcodeLifter>>,
+    /// 当前分析函数，入口由本次工作参数确定。
+    pub function: Option<PcodeFunction>,
 }
 
 impl FFDec {
@@ -35,25 +39,23 @@ impl FFDec {
     pub fn Go(&mut self, params: FFDecParams) {
         log::info!("目标文件：{}", params.binary_path.display());
         log::debug!("镜像基址：{:x?}，入口地址：{:x?}", params.image_base, params.entry_address);
+        self.function = None;
         self.image = None;
         self.disassembler = None;
         self.lifter = None;
-        let image = Pe::new(&params.binary_path).expect("PE 加载失败");
+        let image = Rc::new(Pe::new(&params.binary_path).expect("PE 加载失败"));
         let header = image.header().expect("PE 头部解析失败");
         let image_base = params.image_base.unwrap_or(header.image_base);
         let entry = params.entry_address.unwrap_or_else(|| image_base.checked_add(header.entry_rva as u64).expect("入口地址溢出"));
-        let architecture = match header.machine {
-            0x8664 => Architecture::X64,
-            0xaa64 => Architecture::Arm64,
-            0x1c4 => Architecture::Thumb,
-            0x1c0 if entry & 1 != 0 => Architecture::Thumb,
-            0x1c0 => Architecture::Arm,
-            machine => panic!("不支持的反汇编架构：Machine={machine:#x}"),
-        };
-        self.disassembler = Some(disasm::new(architecture).expect("Capstone 初始化失败"));
+        let architecture = image.architecture(entry).expect("PE 架构识别失败");
+        let disassembler = Rc::new(disasm::new(architecture).expect("Capstone 初始化失败"));
         log::info!("Capstone 解码模式：{architecture:?}");
-        self.lifter = Some(PcodeLifter::new(architecture).expect("SLEIGH 初始化失败"));
-
+        let lifter = Rc::new(PcodeLifter::new(architecture).expect("SLEIGH 初始化失败"));
+        self.function = Some(PcodeFunction::new(entry, Rc::clone(&image), Rc::clone(&disassembler), Rc::clone(&lifter)));
+        log::info!("创建 PcodeFunction，入口：{entry:#x}");
+        self.function.as_mut().expect("PcodeFunction 尚未初始化").explore_cfg();
+        self.disassembler = Some(disassembler);
+        self.lifter = Some(lifter);
         self.image = Some(image);
     }
 }

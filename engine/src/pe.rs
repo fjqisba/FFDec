@@ -1,6 +1,7 @@
 //! PE32/PE32+ 文件操作。字节是唯一状态来源，头部和区段信息按需解析。
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
+use crate::disasm::Architecture;
 
 fn invalid(message: &str) -> Error { Error::new(ErrorKind::InvalidData, message) }
 fn range(bytes: &[u8], offset: usize, size: usize) -> io::Result<&[u8]> {
@@ -65,6 +66,19 @@ impl Pe {
 
     pub fn bytes(&self) -> &[u8] { &self.bytes }
 
+    /// 根据 PE Machine 和实际分析入口选择解码模式。
+    /// entry 使用调用方最终确定的 VA，保留 ARM 入口最低位的 Thumb 标记。
+    pub fn architecture(&self, entry: u64) -> io::Result<Architecture> {
+        match self.header()?.machine {
+            0x8664 => Ok(Architecture::X64),
+            0xaa64 => Ok(Architecture::Arm64),
+            0x1c4 => Ok(Architecture::Thumb),
+            0x1c0 if entry & 1 != 0 => Ok(Architecture::Thumb),
+            0x1c0 => Ok(Architecture::Arm),
+            machine => Err(invalid(&format!("不支持的反汇编架构：Machine={machine:#x}"))),
+        }
+    }
+
     // 仅计算位置，不保存第二套头部或索引状态。
     fn layout(&self) -> io::Result<(usize, usize, usize)> {
         if range(&self.bytes, 0, 2)? != b"MZ" { return Err(invalid("缺少 MZ 签名")); }
@@ -95,7 +109,10 @@ impl Pe {
         }).collect()
     }
 
-    fn validate(&self) -> io::Result<()> {
+    /// 校验当前字节中的 PE 结构：签名、头部长度、对齐参数、数据目录数量、
+    /// 区段文件范围、虚拟范围及区段重叠；失败返回具体错误，不修改文件。
+    /// 这是结构一致性检查，不验证目录内容、数字签名或程序可执行性。
+    pub fn validate(&self) -> io::Result<()> {
         length(self.bytes.len())?;
         let h = self.header()?;
         align(0, h.file_alignment)?;
@@ -130,6 +147,23 @@ impl Pe {
             if rva >= s.virtual_address && rva - s.virtual_address < s.raw_size { return Ok(s.raw_offset + rva - s.virtual_address); }
         }
         Err(invalid("RVA 没有对应的文件数据"))
+    }
+
+    /// 按 VA 借用连续映射的文件数据，范围止于当前头部或区段的原始数据末尾。
+    /// 不跨区段拼接，不为虚拟零填充区域伪造字节。
+    pub fn data_at_va(&self, address: u64) -> io::Result<&[u8]> {
+        let header = self.header()?;
+        let rva = u32::try_from(address.checked_sub(header.image_base).ok_or_else(|| invalid("VA 低于镜像基址"))?).map_err(|_| invalid("VA 对应的 RVA 超出 32 位范围"))?;
+        if rva < header.size_of_headers {
+            return range(&self.bytes, rva as usize, (header.size_of_headers - rva) as usize);
+        }
+        for section in self.sections()? {
+            if rva >= section.virtual_address && rva - section.virtual_address < section.raw_size {
+                let delta = (rva - section.virtual_address) as usize;
+                return range(&self.bytes, section.raw_offset as usize + delta, section.raw_size as usize - delta);
+            }
+        }
+        Err(invalid("VA 没有对应的文件数据"))
     }
 
     pub fn section_data(&self, index: usize) -> io::Result<&[u8]> {

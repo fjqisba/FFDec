@@ -9,6 +9,8 @@ capstone = { version = "=0.14.0", default-features = false, features = ["std", "
 env_logger = "=0.11.11"
 log = "=0.4.35"
 sleigh = { package = "wazabin-sleigh", version = "=0.1.15" }
+bincode = { version = "=2.0.1", features = ["serde"] }
+sha2 = "=0.10.9"
 # 固定纯 Rust 解析器版本，避免引入 stacker/psm 原生构建。
 pest = "=2.8.6"
 pest_derive = "=2.8.6"
