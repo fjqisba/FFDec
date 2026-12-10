@@ -1,0 +1,9 @@
+[package]
+name = "ffdec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+
+[dependencies]
+env_logger = "=0.11.11"
+log = "=0.4.35"
