@@ -2,6 +2,7 @@
 use crate::disasm::Architecture;
 use std::path::Path;
 use sha2::{Digest, Sha256};
+mod text;
 pub use sleigh::{ContextBytes, ContextDatabase, InstructionPcode, Opcode, PcodeOp, Varnode};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

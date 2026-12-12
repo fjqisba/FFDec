@@ -1,0 +1,189 @@
+//! 直接解释完成特殊 Lift 的 raw P-code。路径选择由 explore_cfg 决定。
+mod expr;
+mod storage;
+
+pub use expr::Expr;
+use crate::{StateKey, pcode::{LiftedInstruction, Opcode, Result, Varnode}};
+use sleigh::{SpaceId, SpaceType};
+use std::{collections::HashMap, rc::Rc};
+use storage::join_bytes;
+
+pub struct PcodeSymbolicExecutor;
+
+impl PcodeSymbolicExecutor {
+    /// 只读展示当前路径的符号绑定，按名称排序，便于比较两次输出。
+    pub fn format_state(&self, state_map: &HashMap<StateKey, Rc<Expr>>, spec: &sleigh::CompiledSpec) -> String {
+        let mut lines = Vec::new();
+        for (key, value) in state_map {
+            let name = match key {
+                StateKey::Register(node) => expr::register_name(spec, *node),
+                StateKey::Memory { space, address, size } => format!("{}[{}]", expr::memory_name(spec, *space, *size), address.format(spec)),
+            };
+            lines.push(format!("{name} = {}", value.format(spec)));
+        }
+        lines.sort_unstable();
+        lines.join("\n")
+    }
+
+    /// 每次消费一条机器指令。只返回本条显式产生的目标，顺序执行返回 None。
+    #[allow(non_snake_case)]
+    pub fn updateIns(&self, state_map: &mut HashMap<StateKey, Rc<Expr>>, ins: &LiftedInstruction<'_, '_>) -> Result<Option<Rc<Expr>>> {
+        use Opcode::*;
+        let spec = ins.decoded.spec();
+        let ops = &ins.pcode.ops;
+        let pc_size = spec.spaces().find(|s| s.id == spec.default_space()).unwrap().address_size();
+        let rip = spec.register("RIP").and_then(|r| spec.register_varnode(r.id));
+        let fallthrough = Expr::constant(ins.decoded.next_address() as u128, pc_size);
+        let mut target = None;
+        // unique 按字节覆盖，生命周期限于这条机器指令，不污染下一条的同名临时量。
+        // 每个字节同时保留写入条件，防止汇合后读到只在一侧定义的值。
+        let mut unique: HashMap<u64, (Rc<Expr>, Rc<Expr>)> = HashMap::new();
+        let mut index = 0;
+        let mut active = Expr::constant(1, 1);
+        // 向前跳到某个 P-code 索引的条件在该索引处汇合，不复制整份 VM 状态。
+        let mut incoming = vec![None; ops.len() + 1];
+        while index < ops.len() {
+            let op = &ops[index];
+            if let Some(condition) = incoming[index].take() {
+                active = Expr::op(BoolOr, vec![active, condition], 1)?;
+            }
+            if active.as_const() == Some(0) {
+                index += 1;
+                continue;
+            }
+            let mut next = index + 1;
+            let result = (|| -> Result<()> {
+                let read = |v: Varnode| -> Result<Rc<Expr>> {
+                    if v.is_constant() { return Ok(Expr::constant(v.offset as u128, v.size)); }
+                    let space = spec.spaces().find(|s| s.id == v.space).ok_or("未知的地址空间")?;
+                    match space.space().ty {
+                        SpaceType::Register => Ok(self.read_register(state_map, spec, v)),
+                        SpaceType::Unique => {
+                            let bytes = (0..v.size).map(|i| {
+                                let offset = v.offset + i as u64;
+                                let (defined, value) = unique.get(&offset).ok_or_else(|| format!("读取未定义的 unique 字节 {offset:#x}"))?;
+                                if !active.implies(defined) { return Err(format!("unique 字节 {offset:#x} 并非在所有可达分支上都已定义")); }
+                                Ok(value.clone())
+                            }).collect::<std::result::Result<Vec<_>, _>>()?;
+                            Ok(join_bytes(bytes.into_iter()))
+                        }
+                        SpaceType::Ram | SpaceType::Rom => {
+                            let address = Expr::constant(v.offset as u128, space.address_size());
+                            Ok(self.read_memory(state_map, v.space, address, v.size))
+                        }
+                    }
+                };
+                let input = |i: usize| read(op.inputs[i]);
+                match op.opcode {
+                    Branch | CBranch | Call | BranchInd | CallInd | Return => {
+                        let dest = op.inputs[0];
+                        // 间接目标在分支发生前读取，此时输入仍受原路径条件约束。
+                        if matches!(op.opcode, BranchInd | CallInd | Return) {
+                            let dest = input(0)?;
+                            target = Some(Expr::ite(active.clone(), dest, target.take().unwrap_or_else(|| fallthrough.clone())));
+                            active = Expr::constant(0, 1);
+                            return Ok(());
+                        }
+                        let taken = if op.opcode == CBranch {
+                            let condition = input(1)?;
+                            let test = if let Some(c) = condition.as_const() { Expr::constant((c != 0) as u128, 1) } else { condition };
+                            let taken = Expr::op(BoolAnd, vec![active.clone(), test.clone()], 1)?;
+                            active = Expr::op(BoolAnd, vec![active.clone(), Expr::op(BoolNegate, vec![test], 1)?], 1)?;
+                            taken
+                        } else {
+                            std::mem::replace(&mut active, Expr::constant(0, 1))
+                        };
+                        if taken.as_const() == Some(0) { return Ok(()); }
+                        if matches!(op.opcode, Branch | CBranch) && dest.is_constant() {
+                            // 相对跳转的单位是 P-code 操作，基准为当前索引。
+                            let shift = 64 - dest.size * 8;
+                            let delta = ((dest.offset << shift) as i64) >> shift;
+                            let to = index.checked_add_signed(delta as isize).filter(|&i| i <= ops.len()).ok_or("指令内跳转越界")?;
+                            if to <= index {
+                                if taken.as_const() != Some(1) { return Err("无法确定指令内符号循环的出口".into()); }
+                                next = to;
+                                active = taken;
+                            } else {
+                                incoming[to] = Some(match incoming[to].take() {
+                                    Some(prev) => Expr::op(BoolOr, vec![prev, taken], 1)?,
+                                    None => taken,
+                                });
+                            }
+                        } else {
+                            let dest = Expr::constant(dest.offset as u128, pc_size);
+                            target = Some(Expr::ite(taken, dest, target.take().unwrap_or_else(|| fallthrough.clone())));
+                        }
+                        return Ok(());
+                    }
+                    CallOther => {
+                        let id = op.inputs[0].offset as usize;
+                        let name = spec.pcode_ops().nth(id).unwrap_or("未知 userop");
+                        return Err(format!("未建模的 CALLOTHER {name} ({id})").into());
+                    }
+                    MultiEqual | Indirect | CpoolRef | New | SegmentOp => return Err("缺少执行该操作所需的外部语义".into()),
+                    _ => {}
+                }
+
+                let value = if matches!(op.opcode, Load | Store) {
+                    let space_id = SpaceId::from(usize::try_from(op.inputs[0].offset)?);
+                    let space = spec.spaces().find(|s| s.id == space_id).ok_or("未知的内存空间")?;
+                    let mut address = input(1)?;
+                    if address.size() != space.address_size() { return Err("内存地址宽度与地址空间不符".into()); }
+                    if space.word_size() != 1 {
+                        address = Expr::op(IntMult, vec![address, Expr::constant(space.word_size() as u128, space.address_size())], space.address_size())?;
+                    }
+                    if !matches!(space.space().ty, SpaceType::Ram | SpaceType::Rom) {
+                        return Err("间接访问非内存地址空间尚未建模".into());
+                    }
+                    if op.opcode == Store {
+                        let mut value = input(2)?;
+                        if active.as_const() != Some(1) {
+                            let old = self.read_memory(state_map, space_id, address.clone(), value.size());
+                            value = Expr::ite(active.clone(), value, old);
+                        }
+                        self.write_memory(state_map, space_id, address, value);
+                        return Ok(());
+                    }
+                    self.read_memory(state_map, space_id, address, op.output.ok_or("LOAD 缺少输出")?.size)
+                } else {
+                    let args = op.inputs.iter().copied().map(read).collect::<Result<Vec<_>>>()?;
+                    Expr::op(op.opcode, args, op.output.ok_or("运算缺少输出")?.size)?
+                };
+                let dst = op.output.unwrap();
+                if dst.size != value.size() { return Err("结果宽度与输出不符".into()); }
+                let space = spec.spaces().find(|s| s.id == dst.space).ok_or("未知的输出空间")?;
+                if matches!(space.space().ty, SpaceType::Unique) {
+                    for i in 0..dst.size {
+                        let offset = dst.offset + i as u64;
+                        let mut byte = Expr::extract(&value, i, 1);
+                        let mut defined = active.clone();
+                        if active.as_const() != Some(1) && let Some((old_condition, old)) = unique.get(&offset) {
+                            defined = Expr::op(BoolOr, vec![active.clone(), old_condition.clone()], 1)?;
+                            byte = Expr::ite(active.clone(), byte, old.clone());
+                        }
+                        unique.insert(offset, (defined, byte));
+                    }
+                    return Ok(());
+                }
+                if Some(dst) == rip {
+                    target = Some(Expr::ite(active.clone(), value.clone(), target.take().unwrap_or_else(|| fallthrough.clone())));
+                }
+                let value = if active.as_const() == Some(1) { value } else { Expr::ite(active.clone(), value, read(dst)?) };
+                match space.space().ty {
+                    SpaceType::Register => self.write_register(state_map, spec, dst, value),
+                    SpaceType::Ram | SpaceType::Rom => self.write_memory(state_map, dst.space, Expr::constant(dst.offset as u128, space.address_size()), value),
+                    SpaceType::Unique => unreachable!(),
+                }
+                Ok(())
+            })();
+            result.map_err(|e| format!("{:#x}:{index:x} {:?} 执行失败，{e}", ins.decoded.address(), op.opcode))?;
+            index = next;
+        }
+        if let Some(rip) = rip && ops.iter().any(|op| op.opcode == CBranch && !op.inputs[0].is_constant()) {
+            // 机器级条件跳转必须更新 RIP：条件为假时写顺序地址，未知时保留条件表达式。
+            // constant-space 目标是指令内部跳转，不改变机器 RIP。
+            self.write_register(state_map, spec, rip, target.clone().unwrap_or(fallthrough));
+        }
+        Ok(target)
+    }
+}

@@ -1,5 +1,9 @@
 use std::rc::Rc;
-use crate::{pe::Pe, pcode::{ContextDatabase, PcodeLifter}};
+use capstone::{arch::x86::{X86Insn, X86OperandType}, prelude::*};
+use crate::{Expr, PcodeSymbolicExecutor, VM_CONTEXT, pe::Pe, pcode::{ContextDatabase, InstructionPcode, LiftedInstruction, Opcode, PcodeLifter, PcodeOp, Varnode}};
+
+#[cfg(test)]
+mod symbolic_tests;
 
 /// P-code 函数及其分析资源，作为后续 VMP 反混淆的核心对象。
 pub struct PcodeFunction {
@@ -9,44 +13,197 @@ pub struct PcodeFunction {
     pub image: Rc<Pe>,
     pub disassembler: Rc<capstone::Capstone>,
     pub lifter: Rc<PcodeLifter>,
+    /// 函数内部持有解码上下文，逐条 Lift 时延续指令产生的上下文效果。
+    context: ContextDatabase,
 }
 
 impl PcodeFunction {
     /// 仅接收现有资源，不复制镜像或重新初始化引擎。
     pub fn new(entry_address: u64, image: Rc<Pe>, disassembler: Rc<capstone::Capstone>, lifter: Rc<PcodeLifter>) -> Self {
-        Self { entry_address, image, disassembler, lifter }
+        let context = ContextDatabase::new(lifter.specification());
+        Self { entry_address, image, disassembler, lifter, context }
     }
 
-    /// 从入口顺序反汇编并 Lift，分支指令保留标准 P-code 语义，暂不跟踪分支。
+    /// 从入口反汇编并 Lift，直接跟踪 JMP IMM 和 CALL IMM；特殊模式下 JMP 写 RIP，CALL 压栈后写 RIP。
     pub fn explore_cfg(&mut self) {
-        let mut address = self.entry_address;
-        let mut context = ContextDatabase::new(self.lifter.specification());
+        let executor = PcodeSymbolicExecutor;
+        let mut vm = VM_CONTEXT::default();
+        let mut address = Some(self.entry_address);
+        while let Some(current_address) = address {
+            let (instruction, mut next_address) = self.disassemble_instruction(current_address);
+            let detail = self.disassembler.insn_detail(&instruction).expect("读取指令详情失败");
+            let is_jump = detail.groups().contains(&capstone::InsnGroupId(capstone::InsnGroupType::CS_GRP_JUMP as u8));
+            let is_call = detail.groups().contains(&capstone::InsnGroupId(capstone::InsnGroupType::CS_GRP_CALL as u8));
+            let is_jmp_imm = instruction.id() == capstone::InsnId(X86Insn::X86_INS_JMP as u32)
+                && detail.arch_detail().x86().is_some_and(|x86| matches!(x86.operands().next().map(|op| op.op_type), Some(X86OperandType::Imm(_))));
+            let is_call_imm = instruction.id() == capstone::InsnId(X86Insn::X86_INS_CALL as u32)
+                && detail.arch_detail().x86().is_some_and(|x86| matches!(x86.operands().next().map(|op| op.op_type), Some(X86OperandType::Imm(_))));
+            let is_jmp_reg = instruction.id() == capstone::InsnId(X86Insn::X86_INS_JMP as u32)
+                && detail.arch_detail().x86().is_some_and(|x86| matches!(x86.operands().next().map(|op| op.op_type), Some(X86OperandType::Reg(_))));
+            let is_jcc = detail.arch_detail().x86().is_some() && [
+                X86Insn::X86_INS_JA, X86Insn::X86_INS_JAE, X86Insn::X86_INS_JB, X86Insn::X86_INS_JBE,
+                X86Insn::X86_INS_JE, X86Insn::X86_INS_JNE, X86Insn::X86_INS_JG, X86Insn::X86_INS_JGE,
+                X86Insn::X86_INS_JL, X86Insn::X86_INS_JLE, X86Insn::X86_INS_JO, X86Insn::X86_INS_JNO,
+                X86Insn::X86_INS_JP, X86Insn::X86_INS_JNP, X86Insn::X86_INS_JS, X86Insn::X86_INS_JNS,
+            ].iter().any(|id| instruction.id().0 == *id as u32);
+            log::debug!("{instruction}");
 
-        while let Some(next_address) = self.lift_instruction(address, &mut context) {
+            // instruction 提供 id/address/mnemonic/op_str，detail.arch_detail() 提供架构操作数。
+            // 跳转组包含 JMP 和条件跳转；精确区分时在这里判断 instruction.id()。
+            if is_jump {
+                // 在这里续写 JMP / 条件跳转的处理。
+            } else if is_call {
+                // 在这里续写 CALL 的处理。
+            }
+
+            // 在上面的指令判断完成后决定是否使用特殊 Lift。
+            let lifted = self.lift_instruction(&instruction, true);
+            for ins in &lifted {
+                // 使用改写后的 IR 更新当前路径，是否跟踪目标仍由上层决定。
+                let target = executor.updateIns(&mut vm.state_map, ins).expect("符号执行失败");
+                if let Some(target) = &target { log::trace!("控制转移目标 {}", target.format(ins.decoded.spec())); }
+            }
+            if is_jmp_imm {
+                // 符号更新完成后，直接使用 Capstone 已解析的绝对跳转地址。
+                let detail = self.disassembler.insn_detail(&instruction).expect("读取 JMP 操作数失败");
+                let X86OperandType::Imm(target) = detail.arch_detail().x86().unwrap().operands().next().unwrap().op_type else { unreachable!() };
+                next_address = Some(target as u64);
+            }
+            if is_call_imm {
+                // 返回地址已由 updateIns 压栈，下一步直接进入 CALL 的绝对目标地址。
+                let detail = self.disassembler.insn_detail(&instruction).expect("读取 CALL 操作数失败");
+                let X86OperandType::Imm(target) = detail.arch_detail().x86().unwrap().operands().next().unwrap().op_type else { unreachable!() };
+                next_address = Some(target as u64);
+            }
+            if is_jmp_reg {
+                // 显示完成当前 JMP 符号更新后的寄存器与内存状态。
+                log::info!("JMP REG {current_address:#x}，state_map：\n{}", executor.format_state(&vm.state_map, self.lifter.specification()));
+                // 特殊 Lift 已将跳转寄存器的值写入 RIP，从当前符号状态取出目标。
+                let target = self.read_rip(&vm);
+                if let Some(target) = target.as_const() {
+                    next_address = Some(u64::try_from(target).expect("JMP REG 目标超出地址范围"));
+                }
+            }
+            if is_jcc {
+                // updateIns 已按当前标志位写入 RIP；上层只接受唯一的常量后继。
+                let target = self.read_rip(&vm);
+                let target = target.as_const().unwrap_or_else(|| panic!("JCC {instruction} 无法确定唯一后继，RIP = {}", target.format(self.lifter.specification())));
+                next_address = Some(u64::try_from(target).expect("JCC 目标超出地址范围"));
+            }
             address = next_address;
         }
     }
 
-    /// 按地址完成单条指令的取字节、反汇编、Lift 和日志输出。
-    /// 返回顺序后继地址；当前连续映射的数据已消费完时返回 None，失败直接报错。
-    fn lift_instruction(&self, address: u64, context: &mut ContextDatabase) -> Option<u64> {
+    /// 从当前 VM 状态读取 RIP，集中处理 SLEIGH 寄存器定位与符号值查询。
+    fn read_rip(&self, vm: &VM_CONTEXT) -> Rc<Expr> {
+        let spec = self.lifter.specification();
+        let rip = spec.register_varnode(spec.register("RIP").expect("SLEIGH 缺少 RIP").id).unwrap();
+        PcodeSymbolicExecutor.read_register(&vm.state_map, spec, rip)
+    }
+
+    /// 按地址读取一条 Capstone 指令，同时给出当前连续映射内的顺序后继地址。
+    /// OwnedInsn 自己持有指令及详情，上层可直接使用，不依赖临时解码数组的生命周期。
+    fn disassemble_instruction(&self, address: u64) -> (capstone::OwnedInsn<'static>, Option<u64>) {
         let bytes = self.image.data_at_va(address).unwrap_or_else(|e| panic!("读取指令失败 {address:#x}：{e}"));
         let instructions = self.disassembler.disasm_count(bytes, address, 1).unwrap_or_else(|e| panic!("反汇编失败 {address:#x}：{e}"));
         let instruction = instructions.iter().next().unwrap_or_else(|| panic!("无法解码指令 {address:#x}"));
         let size = instruction.bytes().len();
         assert!(size > 0, "指令长度为零 {address:#x}");
-        log::debug!("{instruction}");
+        let next_address = address.checked_add(size as u64).expect("下一条指令地址溢出");
+        (capstone::OwnedInsn::from(instruction), (size < bytes.len()).then_some(next_address))
+    }
 
-        let lifted = self.lifter.lift(instruction.bytes(), address, &context.context_at(address)).unwrap_or_else(|e| panic!("Lift 失败 {address:#x}：{e}"));
-        for lifted_instruction in &lifted {
-            assert_eq!(lifted_instruction.decoded.len(), size, "Capstone 与 SLEIGH 指令长度不一致 {address:#x}");
-            // 上下文由当前探索路径持有，单条指令处理后显式传播其效果。
-            context.apply(&lifted_instruction.decoded);
-            for op in &lifted_instruction.pcode.ops {
-                log::debug!("  {op:?}");
+    /// 仅提升已解码的指令、传播上下文并输出 P-code，指令分类和控制流判断由 explore_cfg 决定。
+    fn lift_instruction<'spec, 'bytes>(&'spec mut self, instruction: &'bytes capstone::Insn<'_>, special_lift: bool) -> Vec<LiftedInstruction<'spec, 'bytes>> {
+        let address = instruction.address();
+        let context = self.context.context_at(address);
+        let spec = self.lifter.specification();
+        let mut lifted = if special_lift && instruction.id() == capstone::InsnId(X86Insn::X86_INS_PUSHFQ as u32) && spec.register("RIP").is_some() {
+            // 仍由 SLEIGH 解码，但跳过完整的 packflags / packeflags 展开。
+            let decoded = sleigh::Decoder::new(spec).decode_one(address, instruction.bytes(), &context).unwrap_or_else(|e| panic!("PUSHFQ 解码失败 {address:#x}：{e}"));
+            let mut pcode = InstructionPcode::new();
+            let unique = spec.space("unique").unwrap().id;
+            let bit = Varnode::new(unique, 0, 1);
+            let term = Varnode::new(unique, 8, 8);
+            let packed = Varnode::new(unique, 16, 8);
+            // 只把 Jcc 使用的五个标志打包到原位，其他位为零，不修改标志寄存器本身。
+            for (name, shift) in [("CF", 0), ("PF", 2), ("ZF", 6), ("SF", 7), ("OF", 11)] {
+                let flag = spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+                pcode.ops.push(PcodeOp::new(Opcode::IntAnd, Some(bit), vec![flag, Varnode::constant(1, 1)]));
+                if shift == 0 {
+                    pcode.ops.push(PcodeOp::new(Opcode::IntZext, Some(packed), vec![bit]));
+                } else {
+                    pcode.ops.push(PcodeOp::new(Opcode::IntZext, Some(term), vec![bit]));
+                    pcode.ops.push(PcodeOp::new(Opcode::IntLeft, Some(term), vec![term, Varnode::constant(shift, 4)]));
+                    pcode.ops.push(PcodeOp::new(Opcode::IntOr, Some(packed), vec![packed, term]));
+                }
+            }
+            let rsp = spec.register_varnode(spec.register("RSP").unwrap().id).unwrap();
+            let ram = Varnode::constant(usize::from(spec.default_space()) as u64, 4);
+            pcode.ops.push(PcodeOp::new(Opcode::IntSub, Some(rsp), vec![rsp, Varnode::constant(8, 8)]));
+            pcode.ops.push(PcodeOp::new(Opcode::Store, None, vec![ram, rsp, packed]));
+            vec![LiftedInstruction { decoded, pcode }]
+        } else {
+            self.lifter.lift(instruction.bytes(), address, &context).unwrap_or_else(|e| panic!("Lift 失败 {address:#x}：{e}"))
+        };
+        if special_lift && instruction.id() == capstone::InsnId(X86Insn::X86_INS_JMP as u32) {
+            let detail = self.disassembler.insn_detail(instruction).expect("读取 JMP 操作数失败");
+            let arch_detail = detail.arch_detail();
+            if let Some(x86) = arch_detail.x86() && let Some(rip) = spec.register("RIP") {
+                let rip = spec.register_varnode(rip.id).unwrap();
+                let target = match x86.operands().next().expect("JMP 缺少目标操作数").op_type {
+                    X86OperandType::Reg(reg) => {
+                        let name = self.disassembler.reg_name(reg).expect("JMP 目标寄存器没有名称").to_ascii_uppercase();
+                        Some(spec.register_varnode(spec.register(&name).expect("SLEIGH 缺少 JMP 目标寄存器").id).unwrap())
+                    }
+                    // Capstone 的立即数已解析为绝对目标 VA，不是指令编码中的相对位移。
+                    X86OperandType::Imm(target) => Some(Varnode::constant(target as u64, rip.size)),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    for instruction in &mut lifted {
+                        for op in &mut instruction.pcode.ops {
+                            if matches!(op.opcode, Opcode::Branch | Opcode::BranchInd) {
+                                // 真正改写 IR：JMP REG/IMM 变成 RIP = REG/IMM，不再产生跳转操作。
+                                op.opcode = Opcode::Copy;
+                                op.output = Some(rip);
+                                op.inputs = vec![target];
+                            }
+                        }
+                    }
+                }
             }
         }
-        let next_address = address.checked_add(size as u64).expect("下一条指令地址溢出");
-        (size < bytes.len()).then_some(next_address)
+        if special_lift && instruction.id() == capstone::InsnId(X86Insn::X86_INS_CALL as u32) {
+            let detail = self.disassembler.insn_detail(instruction).expect("读取 CALL 详情失败");
+            if detail.arch_detail().x86().is_some() && let Some(rip) = spec.register("RIP") {
+                let rip = spec.register_varnode(rip.id).unwrap();
+                for instruction in &mut lifted {
+                    for op in &mut instruction.pcode.ops {
+                        if matches!(op.opcode, Opcode::Call | Opcode::CallInd | Opcode::Branch | Opcode::BranchInd) {
+                            // SLEIGH 已生成返回地址压栈；CALL 到下一条指令可能以 BRANCH 表示。
+                            // 间接目标沿用压栈前捕获的值，不能在 RSP 改变后重新读取寄存器或内存。
+                            if matches!(op.opcode, Opcode::Call | Opcode::Branch) {
+                                op.inputs[0] = Varnode::constant(op.inputs[0].offset, rip.size);
+                            }
+                            op.opcode = Opcode::Copy;
+                            op.output = Some(rip);
+                        }
+                    }
+                }
+            }
+        }
+        // 尚无特殊规则的指令保留普通 Lift 的结果。
+        for lifted_instruction in &lifted {
+            assert_eq!(lifted_instruction.decoded.len(), instruction.bytes().len(), "Capstone 与 SLEIGH 指令长度不一致 {address:#x}");
+            // 复用函数内部的上下文，不能每条指令重新初始化，否则会丢失 Thumb IT 等状态。
+            self.context.apply(&lifted_instruction.decoded);
+            if log::log_enabled!(log::Level::Debug) {
+                for line in self.lifter.format_pcode(lifted_instruction.decoded.address(), &lifted_instruction.pcode).lines() {
+                    log::debug!("  {line}");
+                }
+            }
+        }
+        lifted
     }
 }
