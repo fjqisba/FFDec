@@ -1,16 +1,19 @@
 //! 直接解释完成特殊 Lift 的 raw P-code。路径选择由 explore_cfg 决定。
 mod expr;
 mod liveness;
+mod dag;
 mod storage;
 
 pub use expr::Expr;
 pub(crate) use storage::aligned_address;
-use crate::{StateKey, pcode::{LiftedInstruction, Opcode, Result, Varnode}};
+use crate::{StateKey, pe::Pe, pcode::{LiftedInstruction, Opcode, Result, Varnode}};
 use sleigh::{SpaceId, SpaceType};
 use std::{collections::HashMap, rc::Rc};
 use storage::join_bytes;
 
-pub struct PcodeSymbolicExecutor;
+pub struct PcodeSymbolicExecutor {
+    pub image: Rc<Pe>,
+}
 
 impl PcodeSymbolicExecutor {
     /// 只读展示当前路径的符号绑定，复合表达式用 eN 引用，后附完整节点定义。
@@ -107,6 +110,26 @@ impl PcodeSymbolicExecutor {
         let spec = ins.decoded.spec();
         let ops = &ins.pcode.ops;
         self.eliminate_dead_state(state_map, spec, ops);
+        // 直接 ram 操作数、LOAD、条件 STORE 的旧值统一按同一规则读取。
+        let load = |state: &HashMap<StateKey, Rc<Expr>>, space: SpaceId, address: Rc<Expr>, size: usize| -> Result<Rc<Expr>> {
+            if space == spec.default_space()
+                && let Some(va) = address.as_const().and_then(|a| u64::try_from(a).ok())
+                && let Some(bytes) = self.image.readonly_data_at_va(va, size)? {
+                // 只读映像不与符号栈做别名展开；已明确写入的字节仍优先于文件内容。
+                return Ok(join_bytes(bytes.iter().enumerate().map(|(i, &byte)| {
+                    for (key, value) in state {
+                        let StateKey::Memory { space: s, address: base, size: len } = key else { continue };
+                        if *s == space && let Some(start) = base.as_const()
+                            && let Some(offset) = (va as u128 + i as u128).checked_sub(start)
+                            && offset < *len as u128 {
+                            return Expr::extract(value, offset as usize, 1);
+                        }
+                    }
+                    Expr::constant(byte as u128, 1)
+                })));
+            }
+            Ok(self.read_memory(state, space, address, size))
+        };
         let pc_size = spec.spaces().find(|s| s.id == spec.default_space()).unwrap().address_size();
         let rip = spec.register("RIP").and_then(|r| spec.register_varnode(r.id));
         let fallthrough = Expr::constant(ins.decoded.next_address() as u128, pc_size);
@@ -145,7 +168,7 @@ impl PcodeSymbolicExecutor {
                         }
                         SpaceType::Ram | SpaceType::Rom => {
                             let address = Expr::constant(v.offset as u128, space.address_size());
-                            Ok(self.read_memory(state_map, v.space, address, v.size))
+                            load(state_map, v.space, address, v.size)
                         }
                     }
                 };
@@ -214,13 +237,13 @@ impl PcodeSymbolicExecutor {
                     if op.opcode == Store {
                         let mut value = input(2)?;
                         if active.as_const() != Some(1) {
-                            let old = self.read_memory(state_map, space_id, address.clone(), value.size());
+                            let old = load(state_map, space_id, address.clone(), value.size())?;
                             value = Expr::ite(active.clone(), value, old);
                         }
                         self.write_memory(state_map, space_id, address, value);
                         return Ok(());
                     }
-                    self.read_memory(state_map, space_id, address, op.output.ok_or("LOAD 缺少输出")?.size)
+                    load(state_map, space_id, address, op.output.ok_or("LOAD 缺少输出")?.size)?
                 } else {
                     let args = op.inputs.iter().copied().map(read).collect::<Result<Vec<_>>>()?;
                     Expr::op(op.opcode, args, op.output.ok_or("运算缺少输出")?.size)?

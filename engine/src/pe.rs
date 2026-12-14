@@ -166,6 +166,59 @@ impl Pe {
         Err(invalid("VA 没有对应的文件数据"))
     }
 
+    /// 只返回完整落在可读、不可写区段的文件字节。装载器会修改的地址不按磁盘常量处理。
+    pub fn readonly_data_at_va(&self, address: u64, size: usize) -> io::Result<Option<&[u8]>> {
+        let header = self.header()?;
+        let Some(rva) = address.checked_sub(header.image_base).and_then(|r| u32::try_from(r).ok()) else { return Ok(None) };
+        let Some(end) = rva.checked_add(length(size)?) else { return Ok(None) };
+        if size == 0 || end > header.size_of_image || rva < header.size_of_headers { return Ok(None); }
+        let Some(section) = self.sections()?.into_iter().find(|s| {
+            let mapped = if s.virtual_size == 0 { s.raw_size } else { s.virtual_size.min(s.raw_size) };
+            s.characteristics & 0xc000_0000 == 0x4000_0000 && rva >= s.virtual_address && end - s.virtual_address <= mapped
+        }) else { return Ok(None) };
+
+        // IAT 由装载器填充，即使位于 .rdata 也不能把文件里的值当作最终地址。
+        if let Some(dir) = self.directory(12)? {
+            let start = u32_at(&self.bytes, dir)?;
+            let len = u32_at(&self.bytes, dir + 4)?;
+            if len != 0 && start < end && rva < start.saturating_add(len) { return Ok(None); }
+        }
+        if let Some(dir) = self.directory(5)? {
+            let reloc = u32_at(&self.bytes, dir)?;
+            let len = u32_at(&self.bytes, dir + 4)? as usize;
+            if len != 0 {
+                let va = header.image_base.checked_add(reloc as u64).ok_or_else(|| invalid("重定位目录地址溢出"))?;
+                let mut blocks = range(self.data_at_va(va)?, 0, len)?;
+                while !blocks.is_empty() {
+                    let page = u32_at(blocks, 0)?;
+                    let block_size = u32_at(blocks, 4)? as usize;
+                    if block_size < 8 || block_size % 2 != 0 { return Err(invalid("重定位块长度无效")); }
+                    let items = range(blocks, 8, block_size - 8)?;
+                    let mut entries = items.chunks_exact(2);
+                    while let Some(item) = entries.next() {
+                        let entry = u16::from_le_bytes(item.try_into().unwrap());
+                        let width = match entry >> 12 {
+                            0 => continue, // ABSOLUTE 填充项
+                            1 | 2 => 2,
+                            4 => {
+                                // HIGHADJ 的下一项是附加值，不是第二个重定位位置。
+                                entries.next().ok_or_else(|| invalid("HIGHADJ 缺少附加值"))?;
+                                2
+                            }
+                            3 => 4,
+                            _ => 8, // DIR64 和 ARM 指令对
+                        };
+                        let pos = u64::from(page) + u64::from(entry & 0xfff);
+                        if pos < u64::from(end) && u64::from(rva) < pos + width { return Ok(None); }
+                    }
+                    blocks = &blocks[block_size..];
+                }
+            }
+        }
+        let offset = section.raw_offset as usize + (rva - section.virtual_address) as usize;
+        Ok(Some(range(&self.bytes, offset, size)?))
+    }
+
     pub fn section_data(&self, index: usize) -> io::Result<&[u8]> {
         let sections = self.sections()?;
         let s = sections.get(index).ok_or_else(|| invalid("区段索引越界"))?;
@@ -344,5 +397,33 @@ impl Pe {
         let checksum = (sum as u32).checked_add(length(bytes.len())?).ok_or_else(|| invalid("校验和溢出"))?;
         put32(&mut bytes, o + 64, checksum);
         std::fs::write(path, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_data_excludes_loader_writes() {
+        let mut image = Pe::new(std::env::current_exe().unwrap()).unwrap();
+        let base = image.header().unwrap().image_base;
+        let text = image.sections().unwrap().into_iter().find(|s| s.name() == ".text").unwrap();
+        let rva = text.virtual_address;
+        let reloc = image.directory(5).unwrap().unwrap();
+        let iat = image.directory(12).unwrap().unwrap();
+        // 构造一个 DIR64 重定位和一个 IAT 槽，验证跨界读取也不能折叠。
+        put32(&mut image.bytes, reloc, rva + 0x100);
+        put32(&mut image.bytes, reloc + 4, 12);
+        let block = text.raw_offset as usize + 0x100;
+        put32(&mut image.bytes, block, rva);
+        put32(&mut image.bytes, block + 4, 12);
+        put16(&mut image.bytes, block + 8, 0xa010);
+        put16(&mut image.bytes, block + 10, 0);
+        put32(&mut image.bytes, iat, rva + 0x20);
+        put32(&mut image.bytes, iat + 4, 8);
+        for (offset, size, known) in [(0, 4, true), (15, 2, false), (23, 2, false), (24, 8, true), (31, 2, false), (39, 1, false), (40, 4, true)] {
+            assert_eq!(image.readonly_data_at_va(base + rva as u64 + offset, size).unwrap().is_some(), known);
+        }
     }
 }

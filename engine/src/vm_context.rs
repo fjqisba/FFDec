@@ -27,20 +27,48 @@ pub struct VM_CONTEXT {
     pub state_map: HashMap<StateKey, Rc<Expr>>,
     /// 新建上下文从 VM_INIT_CONTEXT 开始。
     pub vm_phase: VM_PHASE,
+    /// 虚拟指令指针所在寄存器，未唯一识别时为 None。
+    pub vip_reg: Option<Varnode>,
 }
 
 impl VM_CONTEXT {
-    /// 当前 x64 样本的入口模板。只匹配状态与转移目标，不依赖指令地址、寄存器保存顺序或 eN 编号。
+    /// 初始化时的 4 字节取数。只认有效地址与某个通用寄存器一致的情况，排除辅助索引。
+    pub fn init_vip(&self, spec: &CompiledSpec, cs: &capstone::Capstone, mem: capstone::arch::x86::X86OpMem) -> Option<(Varnode, u64)> {
+        use capstone::arch::x86::X86Reg;
+        if mem.segment() != capstone::RegId::INVALID_REG { return None; }
+        let mut address = mem.disp() as u64;
+        let mut operands = [None, None];
+        for (i, (reg, scale)) in [(mem.base(), 1), (mem.index(), mem.scale() as u64)].into_iter().enumerate() {
+            if reg == capstone::RegId::INVALID_REG || reg.0 == X86Reg::X86_REG_RIZ as u16 || reg.0 == X86Reg::X86_REG_EIZ as u16 { continue; }
+            let name = cs.reg_name(reg)?.to_ascii_uppercase();
+            if matches!(name.as_str(), "RSP" | "RIP") { return None; }
+            let node = spec.register_varnode(spec.register(&name)?.id)?;
+            if node.size != 8 { return None; }
+            let value = u64::try_from(self.state_map.get(&StateKey::Register(node))?.as_const()?).ok()?;
+            address = address.wrapping_add(value.wrapping_mul(scale));
+            operands[i] = Some((node, value));
+        }
+        let mut candidates = operands.into_iter().flatten().filter(|&(_, value)| value == address);
+        let vip = candidates.next()?;
+        if candidates.next().is_some() { return None; }
+        Some(vip)
+    }
+
+    /// 常量分派要求已观察到 VIP 取数；未折叠时仍可按原有分派表达式判断。
     pub fn is_init_complete(&self, spec: &CompiledSpec, target: Option<&Expr>) -> bool {
         let Some(target) = target else { return false };
         let Some(rsp) = spec.register("RSP").and_then(|r| spec.register_varnode(r.id)) else { return false };
         let Some(stack) = self.state_map.get(&StateKey::Register(rsp)) else { return false };
-        // 分派目标为基址加符号扩展后的 32 位偏移。排除初始化过程中穿插的直接 CALL/JMP。
-        let Expr::Op { opcode: Opcode::IntAdd, args, size: 8 } = target else { return false };
-        let [delta, base] = args.as_slice() else { return false };
-        if base.as_const().is_none() || !matches!(delta.as_ref(),
-            Expr::Op { opcode: Opcode::IntSext, args, size: 8 } if matches!(args.as_slice(), [v] if v.size() == 4)) {
-            return false;
+        match target {
+            Expr::Const { size: 8, .. } if self.vip_reg.is_some() => {}
+            Expr::Op { opcode: Opcode::IntAdd, args, size: 8 } => {
+                let [delta, base] = args.as_slice() else { return false };
+                if base.as_const().is_none() || !matches!(delta.as_ref(),
+                    Expr::Op { opcode: Opcode::IntSext, args, size: 8 } if matches!(args.as_slice(), [v] if v.size() == 4)) {
+                    return false;
+                }
+            }
+            _ => return false,
         }
 
         // 保存区由 15 个通用寄存器、打包的条件标志和一个零槽组成。

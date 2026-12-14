@@ -32,7 +32,7 @@ impl Expr {
         self.depth_in(&mut HashMap::new())
     }
 
-    pub(super) fn children<'a>(&'a self, mut visit: impl FnMut(&'a Expr)) {
+    pub(crate) fn children<'a>(&'a self, mut visit: impl FnMut(&'a Expr)) {
         match self {
             Self::Const { .. } | Self::Input(_) | Self::FlagInput(_) => {}
             Self::Memory { address, .. } => visit(address),

@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 use capstone::{arch::x86::{X86Insn, X86OperandType}, prelude::*};
 use crate::{Expr, PcodeSymbolicExecutor, VM_CONTEXT, VM_PHASE, pe::Pe, pcode::{ContextDatabase, InstructionPcode, LiftedInstruction, Opcode, PcodeLifter, PcodeOp, Varnode}};
 
@@ -26,15 +26,9 @@ impl PcodeFunction {
 
     /// 从入口反汇编并 Lift，跟踪 JMP IMM、CALL IMM 和已求出常量目标的 RET。
     pub fn explore_cfg(&mut self) {
-        let executor = PcodeSymbolicExecutor;
+        let executor = PcodeSymbolicExecutor { image: Rc::clone(&self.image) };
         let mut vm = VM_CONTEXT::default();
-        // 仅限制日志中展开的定义。FFDEC_STATE_DEPTH=full 可查看完整表达式图。
-        let display_depth = match std::env::var("FFDEC_STATE_DEPTH").as_deref() {
-            Ok("full") => None,
-            Ok(n) => Some(n.parse().expect("FFDEC_STATE_DEPTH 应为非负整数或 full")),
-            Err(std::env::VarError::NotPresent) => Some(16),
-            Err(e) => panic!("读取 FFDEC_STATE_DEPTH 失败，{e}"),
-        };
+        let mut vip_read = None;
         let mut address = Some(self.entry_address);
         while let Some(current_address) = address {
             if vm.vm_phase == VM_PHASE::VM_HANDLER {
@@ -62,7 +56,7 @@ impl PcodeFunction {
 
             // 命中指定地址时，打印执行当前指令前的符号状态。
             if current_address == 0x14018BB05 {
-                log::debug!("{current_address:#x}，state_map：\n{}", executor.format_bindings(vm.state_map.iter(), self.lifter.specification(), display_depth));
+                log::debug!("{current_address:#x}，状态 DAG：{}", executor.write_state_svg(&vm.state_map, self.lifter.specification(), "init", current_address).display());
             }
 
             // instruction 提供 id/address/mnemonic/op_str，detail.arch_detail() 提供架构操作数。
@@ -71,6 +65,16 @@ impl PcodeFunction {
                 // 在这里续写 JMP / 条件跳转的处理。
             } else if is_call {
                 // 在这里续写 CALL 的处理。
+            }
+
+            // 在 MOV 改写目的寄存器之前辨认取数地址。常量折叠后不再有 Memory 节点可供反查。
+            if instruction.id() == capstone::InsnId(X86Insn::X86_INS_MOV as u32)
+                && let Some(x86) = detail.arch_detail().x86()
+                && let Some(src) = x86.operands().nth(1)
+                && src.size == 4 && let X86OperandType::Mem(mem) = src.op_type
+                && let Some((reg, va)) = vm.init_vip(self.lifter.specification(), &self.disassembler, mem)
+                && self.image.readonly_data_at_va(va, 4).expect("读取 VIP 数据失败").is_some() {
+                vip_read = Some((reg, va));
             }
 
             // 在上面的指令判断完成后决定是否使用特殊 Lift。
@@ -84,9 +88,24 @@ impl PcodeFunction {
                 }
                 // RET 的目标已在弹栈前求值。此处不要再以更新后的 RSP 读取返回地址。
                 if vm.vm_phase == VM_PHASE::VM_INIT_CONTEXT && (is_jump || is_call || is_ret) {
-                    let complete = vm.is_init_complete(ins.decoded.spec(), target.as_deref());
+                    let spec = ins.decoded.spec();
+                    // 正向取数后 VIP 增加 4，反向取数前已减 4。直接 CALL/JMP 不能作为分派出口。
+                    if is_ret || is_jmp_reg {
+                        vm.vip_reg = vip_read.and_then(|(reg, va)| {
+                            let current = executor.read_register(&vm.state_map, spec, reg).as_const()?;
+                            (current == va as u128 || current == va as u128 + 4).then_some(reg)
+                        });
+                    }
+                    let complete = (is_ret || is_jmp_reg) && vm.is_init_complete(spec, target.as_deref());
                     log::debug!("VM_INIT_CONTEXT 检测 {instruction}，完成={complete}");
                     if complete {
+                        if let Some(vip) = vm.vip_reg {
+                            let reg = spec.registers().nth(usize::from(spec.register_at(vip).unwrap())).unwrap();
+                            log::info!("VM_INIT_CONTEXT {current_address:#x}，VIP={} ({:#x})",
+                                reg.name(), executor.read_register(&vm.state_map, spec, vip).as_const().unwrap());
+                        } else {
+                            log::warn!("VM_INIT_CONTEXT {current_address:#x}，无法唯一识别 VIP");
+                        }
                         vm.vm_phase = VM_PHASE::VM_HANDLER;
                         log::info!("VM 初始化结束 {instruction}，进入 VM_HANDLER");
                     }
@@ -107,16 +126,16 @@ impl PcodeFunction {
             }
             if is_jmp_reg {
                 // 显示完成当前 JMP 符号更新后的寄存器与内存状态。
-                log::info!("JMP REG {current_address:#x}，state_map：\n{}", executor.format_bindings(vm.state_map.iter(), self.lifter.specification(), display_depth));
+                log::info!("JMP REG {current_address:#x}，状态 DAG：{}", executor.write_state_svg(&vm.state_map, self.lifter.specification(), "jmp_reg", current_address).display());
                 // 特殊 Lift 已将跳转寄存器的值写入 RIP，从当前符号状态取出目标。
-                let target = self.read_rip(&vm);
+                let target = self.read_rip(&vm, &executor);
                 if let Some(target) = target.as_const() {
                     next_address = Some(u64::try_from(target).expect("JMP REG 目标超出地址范围"));
                 }
             }
             if is_jcc {
                 // updateIns 已按当前标志位写入 RIP；上层只接受唯一的常量后继。
-                let target = self.read_rip(&vm);
+                let target = self.read_rip(&vm, &executor);
                 let target = target.as_const().unwrap_or_else(|| panic!("JCC {instruction} 无法确定唯一后继，RIP = {}", target.format(self.lifter.specification())));
                 next_address = Some(u64::try_from(target).expect("JCC 目标超出地址范围"));
             }
@@ -124,9 +143,11 @@ impl PcodeFunction {
         }
     }
 
-    /// 延续初始化后的符号状态探索 Handler，分派识别和结束规则在此继续补充。
-    fn explore_handler(&mut self, entry_address: u64, vm: &mut VM_CONTEXT) {
-        let executor = PcodeSymbolicExecutor;
+    /// 从空的局部符号状态探索 Handler，分派识别和结束规则在此继续补充。
+    fn explore_handler(&mut self, entry_address: u64, _vm: &mut VM_CONTEXT) {
+        let executor = PcodeSymbolicExecutor { image: Rc::clone(&self.image) };
+        // 本次 Handler 探索独立累积符号状态，结束后丢弃。
+        let mut handler_state_map = HashMap::new();
         let mut address = Some(entry_address);
         log::info!("开始探索 VM_HANDLER，入口 {entry_address:#x}");
         while let Some(current_address) = address {
@@ -140,7 +161,6 @@ impl PcodeFunction {
             let operand = detail.arch_detail().x86().and_then(|x86| x86.operands().next()).map(|op| op.op_type);
             let is_jmp_imm = is_jmp && matches!(operand, Some(X86OperandType::Imm(_)));
             let is_call_imm = is_x86_call && matches!(operand, Some(X86OperandType::Imm(_)));
-            let is_jmp_reg = is_jmp && matches!(operand, Some(X86OperandType::Reg(_)));
             let is_jcc = detail.arch_detail().x86().is_some() && [
                 X86Insn::X86_INS_JA, X86Insn::X86_INS_JAE, X86Insn::X86_INS_JB, X86Insn::X86_INS_JBE,
                 X86Insn::X86_INS_JE, X86Insn::X86_INS_JNE, X86Insn::X86_INS_JG, X86Insn::X86_INS_JGE,
@@ -149,28 +169,37 @@ impl PcodeFunction {
             ].iter().any(|id| instruction.id().0 == *id as u32);
             log::debug!("VM_HANDLER {instruction}");
 
+            if current_address == 0x140210A9C     {
+                log::debug!("{current_address:#x}，状态 DAG：{}", executor.write_state_svg(&handler_state_map, self.lifter.specification(), "handler", current_address).display());
+            }
+
             // 在这里根据 instruction / detail 补充 Handler 特征识别和特殊 Lift 的选择。
             let lifted = self.lift_instruction(&instruction, true);
             for ins in &lifted {
-                let target = executor.updateIns(&mut vm.state_map, ins).expect("Handler 符号执行失败");
-                if is_ret && let Some(va) = target.as_ref().and_then(|expr| expr.as_const()) {
-                    // 返回目标必须使用弹栈前求出的值，不能重新读取更新后的 RSP。
-                    next_address = Some(u64::try_from(va).expect("RET 目标超出地址范围"));
+                let target = executor.updateIns(&mut handler_state_map, ins).expect("Handler 符号执行失败");
+                // 间接 JMP/CALL 和没有 RIP 的架构继续使用本条指令求出的目标。
+                if ((is_ret && ins.decoded.spec().register("RIP").is_none()) || (is_jmp && !is_jmp_imm) || (is_x86_call && !is_call_imm))
+                    && let Some(va) = target.as_ref().and_then(|expr| expr.as_const()) {
+                    next_address = Some(u64::try_from(va).expect("Handler 转移目标超出地址范围"));
                 }
                 if let Some(target) = target { log::trace!("Handler 控制转移目标 {}", target.format(ins.decoded.spec())); }
+            }
+            if is_ret {
+                // RET 已把弹栈前的返回地址写入 RIP；只有解析出常量才覆盖顺序后继。
+                let spec = self.lifter.specification();
+                if let Some(rip) = spec.register("RIP").and_then(|reg| spec.register_varnode(reg.id))
+                    && let Some(va) = executor.read_register(&handler_state_map, spec, rip).as_const() {
+                    next_address = Some(u64::try_from(va).expect("RET 目标超出地址范围"));
+                }
             }
             if is_jmp_imm || is_call_imm {
                 let Some(X86OperandType::Imm(target)) = operand else { unreachable!() };
                 next_address = Some(target as u64);
             }
-            if is_jmp_reg {
-                let target = self.read_rip(vm);
-                if let Some(target) = target.as_const() {
-                    next_address = Some(u64::try_from(target).expect("JMP REG 目标超出地址范围"));
-                }
-            }
             if is_jcc {
-                let target = self.read_rip(vm);
+                let spec = self.lifter.specification();
+                let rip = spec.register_varnode(spec.register("RIP").expect("SLEIGH 缺少 RIP").id).unwrap();
+                let target = executor.read_register(&handler_state_map, spec, rip);
                 let target = target.as_const().unwrap_or_else(|| panic!("JCC {instruction} 无法确定唯一后继，RIP = {}", target.format(self.lifter.specification())));
                 next_address = Some(u64::try_from(target).expect("JCC 目标超出地址范围"));
             }
@@ -183,10 +212,10 @@ impl PcodeFunction {
     }
 
     /// 从当前 VM 状态读取 RIP，集中处理 SLEIGH 寄存器定位与符号值查询。
-    fn read_rip(&self, vm: &VM_CONTEXT) -> Rc<Expr> {
+    fn read_rip(&self, vm: &VM_CONTEXT, executor: &PcodeSymbolicExecutor) -> Rc<Expr> {
         let spec = self.lifter.specification();
         let rip = spec.register_varnode(spec.register("RIP").expect("SLEIGH 缺少 RIP").id).unwrap();
-        PcodeSymbolicExecutor.read_register(&vm.state_map, spec, rip)
+        executor.read_register(&vm.state_map, spec, rip)
     }
 
     /// 按地址读取一条 Capstone 指令，同时给出当前连续映射内的顺序后继地址。

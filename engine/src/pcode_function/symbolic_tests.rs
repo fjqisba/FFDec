@@ -2,6 +2,59 @@ use super::*;
 use crate::{Expr, StateKey, disasm::{self, Architecture}, pcode::PcodeOp};
 
 #[test]
+fn init_vip_uses_the_effective_read_address() {
+    let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+    let spec = lifter.specification();
+    let cs = disasm::new(Architecture::X64).unwrap();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let mut vm = VM_CONTEXT::default();
+    // mov eax, [rdx + r11 - 0x20]：辅助寄存器和位移抵消后，只有 R11 指向取数地址。
+    let ins = cs.disasm_count(&[0x42, 0x8b, 0x44, 0x1a, 0xe0], 0x1000, 1).unwrap();
+    let detail = cs.insn_detail(&ins[0]).unwrap();
+    let X86OperandType::Mem(mem) = detail.arch_detail().x86().unwrap().operands().nth(1).unwrap().op_type else { unreachable!() };
+    vm.state_map.insert(StateKey::Register(reg("R11")), Expr::constant(0x140009000, 8));
+    assert_eq!(vm.init_vip(spec, &cs, mem), None);
+    vm.state_map.insert(StateKey::Register(reg("RDX")), Expr::constant(0x20, 8));
+    assert_eq!(vm.init_vip(spec, &cs, mem), Some((reg("R11"), 0x140009000)));
+    vm.state_map.insert(StateKey::Register(reg("R11")), Expr::constant(0x20, 8));
+    assert_eq!(vm.init_vip(spec, &cs, mem), None);
+}
+
+#[test]
+fn readonly_image_loads_and_overrides() {
+    let mut image = Pe::new(std::env::current_exe().unwrap()).unwrap();
+    let base = image.header().unwrap().image_base;
+    let section = image.sections().unwrap().into_iter().find(|s| s.name() == ".text").unwrap();
+    let va = base + section.virtual_address as u64;
+    image.patch(section.raw_offset, &[0xf8, 0x7b, 0x40, 0x78]).unwrap();
+    let exec = PcodeSymbolicExecutor { image: Rc::new(image) };
+    let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let mut vm = VM_CONTEXT::default();
+    let state = &mut vm.state_map;
+    let stack = exec.read_register(state, spec, reg("RSP"));
+    exec.write_memory(state, spec.default_space(), stack, Expr::constant(0, 8));
+    exec.write_register(state, spec, reg("R10"), Expr::constant(va as u128, 8));
+    let load = lifter.lift(&[0x45, 0x8b, 0x0a], 0x1000, &spec.new_context()).unwrap(); // mov r9d, [r10]
+    exec.updateIns(state, &load[0]).unwrap();
+    assert_eq!(exec.read_register(state, spec, reg("R9")).as_const(), Some(0x78407bf8));
+    exec.write_memory(state, spec.default_space(), Expr::constant(va as u128 + 1, 8), Expr::constant(0xaa, 1));
+    exec.updateIns(state, &load[0]).unwrap();
+    assert_eq!(exec.read_register(state, spec, reg("R9")).as_const(), Some(0x7840aaf8));
+    let mut direct = lifter.lift(&[0x90], 0x1000, &spec.new_context()).unwrap().remove(0);
+    direct.pcode.ops = vec![PcodeOp::new(Opcode::Copy, Some(reg("EAX")), vec![Varnode::new(spec.default_space(), va, 4)])];
+    exec.updateIns(state, &direct).unwrap();
+    assert_eq!(exec.read_register(state, spec, reg("EAX")).as_const(), Some(0x7840aaf8));
+    let writable = exec.image.sections().unwrap().into_iter().find(|s| s.name() == ".data").unwrap();
+    exec.write_register(state, spec, reg("R10"), Expr::constant((base + writable.virtual_address as u64) as u128, 8));
+    exec.updateIns(state, &load[0]).unwrap();
+    assert_eq!(exec.read_register(state, spec, reg("R9")).as_const(), None);
+    let end = va + section.raw_size.min(section.virtual_size) as u64;
+    assert!(exec.image.readonly_data_at_va(end - 1, 2).unwrap().is_none());
+}
+
+#[test]
 fn vm_init_dispatch_requires_saved_context_and_work_stack() {
     let pc = 0x140002000;
     let cs = Rc::new(disasm::new(Architecture::X64).unwrap());
@@ -10,7 +63,7 @@ fn vm_init_dispatch_requires_saved_context_and_work_stack() {
     let mut function = PcodeFunction::new(pc, image, cs.clone(), lifter.clone());
     let spec = lifter.specification();
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
-    let exec = PcodeSymbolicExecutor;
+    let exec = PcodeSymbolicExecutor { image: function.image.clone() };
     let mut vm = VM_CONTEXT::default();
     let initial = exec.read_register(&vm.state_map, spec, reg("RSP"));
     let mut step = |vm: &mut VM_CONTEXT, bytes: &[u8]| {
@@ -52,7 +105,7 @@ fn special_xchg_removes_locks_and_preserves_exchange() {
     let mut function = PcodeFunction::new(pc, image, cs.clone(), lifter.clone());
     let spec = lifter.specification();
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
-    let exec = PcodeSymbolicExecutor;
+    let exec = PcodeSymbolicExecutor { image: function.image.clone() };
     // 无前缀 XCHG 内存形式同样隐式 LOCK；覆盖字节、32 位、64 位及显式前缀。
     for (bytes, size, name) in [
         (&[0x86, 0x03][..], 1, "AL"),
@@ -91,7 +144,7 @@ fn jcc_updates_rip_from_current_flags() {
     let lifter = PcodeLifter::new(Architecture::X64).unwrap();
     let spec = lifter.specification();
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
-    let exec = PcodeSymbolicExecutor;
+    let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
     for cc in 0..16 {
         // JNO 对应 0F 81 43 FC FE FF，完整编码跳往用户给出的 0x1400c750c。
         let bytes = [0x0f, 0x80 + cc, 0x43, 0xfc, 0xfe, 0xff];
@@ -134,6 +187,7 @@ fn special_pushfq_keeps_only_branch_flags() {
     let spec = lifter.specification();
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
     let decoded = cs.disasm_count(&[0x9c], pc, 1).unwrap();
+    let exec = PcodeSymbolicExecutor { image: f.image.clone() };
     let normal = f.lift_instruction(&decoded[0], false).remove(0).pcode;
     let special = f.lift_instruction(&decoded[0], true);
     let ops = &special[0].pcode.ops;
@@ -144,7 +198,6 @@ fn special_pushfq_keeps_only_branch_flags() {
         assert!(!ops.iter().any(|op| op.inputs.contains(&reg(name))));
     }
     // 穷举五个条件标志，其他位保持符号值，确保没有额外输入污染栈顶。
-    let exec = PcodeSymbolicExecutor;
     for flags in (0..=0x8c5).filter(|n| n & !0x8c5 == 0) {
         let mut vm = VM_CONTEXT::default();
         exec.write_register(&mut vm.state_map, spec, reg("RSP"), Expr::constant(0x1000, 8));
@@ -179,7 +232,7 @@ fn flag_inputs_have_one_effective_bit() {
     let lifter = PcodeLifter::new(Architecture::X64).unwrap();
     let spec = lifter.specification();
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
-    let exec = PcodeSymbolicExecutor;
+    let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
     let mut vm = VM_CONTEXT::default();
     for name in ["CF", "PF", "AF", "ZF", "SF", "TF", "IF", "DF", "OF", "NT", "RF", "VM", "AC", "VIF", "VIP", "ID"] {
         let flag = exec.read_register(&vm.state_map, spec, reg(name));
@@ -215,7 +268,7 @@ fn execute_lifted_x64() {
     let spec = lifter.specification();
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
     let ram = spec.default_space();
-    let exec = PcodeSymbolicExecutor;
+    let exec = PcodeSymbolicExecutor { image: f.image.clone() };
     let mut step = |vm: &mut VM_CONTEXT, bytes: &[u8], special| {
         let decoded = cs.disasm_count(bytes, pc, 1).unwrap();
         let lifted = f.lift_instruction(&decoded[0], special);
@@ -315,11 +368,12 @@ fn format_state_keeps_shared_expressions_as_references() {
     vm.state_map.insert(StateKey::Register(reg("RAX")), value);
     // 内存键使用常量，避免在进入打印前触发此次未处理的地址表达式哈希问题。
     vm.state_map.insert(StateKey::Memory { space: spec.default_space(), address: Expr::constant(0x1000, 8), size: 8 }, Expr::constant(0, 8));
-    let short = PcodeSymbolicExecutor.format_bindings(vm.state_map.iter(), spec, Some(16));
+    let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
+    let short = exec.format_bindings(vm.state_map.iter(), spec, Some(16));
     assert!(short.contains("depth=84, nodes=84, folded") && !short.contains(" = ite("));
     assert!(short.contains("MEM64[0x1000] = 0x0"));
     assert_eq!(vm.state_map.len(), 2);
-    let text = PcodeSymbolicExecutor.format_state(&vm.state_map, spec);
+    let text = exec.format_state(&vm.state_map, spec);
     assert!(text.len() < 12_000, "共享节点不应展开成重复文本");
     assert_eq!(text.matches(" = ite(").count(), 80);
     assert_eq!(text.matches(" = MEM64_init[").count(), 1);
@@ -341,7 +395,7 @@ fn liveness_requires_overwrite_on_every_path_before_read() {
     let spec = lifter.specification();
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
     let (rax, rbx, rsp) = (reg("RAX"), reg("RBX"), reg("RSP"));
-    let exec = PcodeSymbolicExecutor;
+    let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
     let mut vm = VM_CONTEXT::default();
     let state = &mut vm.state_map;
     let copy = |out, arg| PcodeOp::new(Opcode::Copy, Some(out), vec![arg]);
@@ -397,7 +451,7 @@ fn reassemble_aligned_stack_bytes_without_merging_unrelated_slices() {
 
 #[test]
 fn aligned_stack_does_not_alias_distant_slots() {
-    let exec = PcodeSymbolicExecutor;
+    let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
     let mut vm = VM_CONTEXT::default();
     let space = sleigh::SpaceId::from(1usize);
     let sp = Rc::new(Expr::Input(Varnode::new(sleigh::SpaceId::from(2usize), 0, 8)));
@@ -416,7 +470,7 @@ fn aligned_stack_does_not_alias_distant_slots() {
 
 #[test]
 fn memory_ranges_and_unknown_aliases() {
-    let exec = PcodeSymbolicExecutor;
+    let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
     let mut vm = VM_CONTEXT::default();
     let map = &mut vm.state_map;
     let space = sleigh::SpaceId::from(1usize);
