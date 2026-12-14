@@ -1,6 +1,6 @@
 use crate::pcode::{Opcode, Result, Varnode};
 use sleigh::{CompiledSpec, SpaceId};
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 /// 与 Varnode 一致，宽度和切片偏移都按字节计。所有节点表示求值时的值。
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -27,6 +27,40 @@ fn signed(value: u128, size: usize) -> i128 {
 }
 
 impl Expr {
+    /// 叶子深度为 0，共享节点只计算一次。深度不参与符号求值。
+    pub fn depth(&self) -> usize {
+        self.depth_in(&mut HashMap::new())
+    }
+
+    pub(super) fn children<'a>(&'a self, mut visit: impl FnMut(&'a Expr)) {
+        match self {
+            Self::Const { .. } | Self::Input(_) | Self::FlagInput(_) => {}
+            Self::Memory { address, .. } => visit(address),
+            Self::Op { args, .. } => { for arg in args { visit(arg); } }
+            Self::Extract { value, .. } => visit(value),
+            Self::Concat { high, low } => { visit(high); visit(low); }
+            Self::Ite { condition, yes, no } => { visit(condition); visit(yes); visit(no); }
+        }
+    }
+
+    /// 显式后序遍历。指针仅在本次遍历中用作标识，不对整棵表达式递归求哈希。
+    pub(super) fn depth_in(&self, depths: &mut HashMap<*const Expr, usize>) -> usize {
+        let mut stack = vec![(self, false)];
+        while let Some((node, visited)) = stack.pop() {
+            let ptr = node as *const Expr;
+            if depths.contains_key(&ptr) { continue; }
+            if visited {
+                let mut depth = 0;
+                node.children(|child| depth = depth.max(depths[&(child as *const Expr)] + 1));
+                depths.insert(ptr, depth);
+            } else {
+                stack.push((node, true));
+                node.children(|child| stack.push((child, false)));
+            }
+        }
+        depths[&(self as *const Expr)]
+    }
+
     /// 显示当前值，入口符号与同名寄存器的当前值用 _init 区分。
     pub fn format(&self, spec: &CompiledSpec) -> String {
         use Opcode::*;
@@ -116,6 +150,13 @@ impl Expr {
         if let (Self::Extract { value: h, offset: a, .. }, Self::Extract { value: l, offset: b, .. }) = (high.as_ref(), low.as_ref())
             && a == &(b + low.size()) && h == l {
             return Self::extract(l, *b, size);
+        }
+        // 低字节被单独修改后，只合并其上方来自同一值的连续切片，保留低位运算。
+        if let Self::Extract { value, offset, size: n } = high.as_ref()
+            && let Self::Concat { high: prev, low: tail } = low.as_ref()
+            && let Self::Extract { value: src, offset: start, size: len } = prev.as_ref()
+            && *offset == start + len && value == src {
+            return Self::concat(Self::extract(src, *start, len + n), tail.clone());
         }
         Rc::new(Self::Concat { high, low })
     }

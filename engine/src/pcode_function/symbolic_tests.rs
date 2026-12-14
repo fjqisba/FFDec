@@ -2,6 +2,89 @@ use super::*;
 use crate::{Expr, StateKey, disasm::{self, Architecture}, pcode::PcodeOp};
 
 #[test]
+fn vm_init_dispatch_requires_saved_context_and_work_stack() {
+    let pc = 0x140002000;
+    let cs = Rc::new(disasm::new(Architecture::X64).unwrap());
+    let lifter = Rc::new(PcodeLifter::new(Architecture::X64).unwrap());
+    let image = Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap());
+    let mut function = PcodeFunction::new(pc, image, cs.clone(), lifter.clone());
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let exec = PcodeSymbolicExecutor;
+    let mut vm = VM_CONTEXT::default();
+    let initial = exec.read_register(&vm.state_map, spec, reg("RSP"));
+    let mut step = |vm: &mut VM_CONTEXT, bytes: &[u8]| {
+        let decoded = cs.disasm_count(bytes, pc, 1).unwrap();
+        let lifted = function.lift_instruction(&decoded[0], true);
+        exec.updateIns(&mut vm.state_map, &lifted[0]).unwrap()
+    };
+    // 使用不同的保存顺序、保存区指针寄存器和间接跳转寄存器。
+    step(&mut vm, &[0x9c]);
+    for n in [0, 1, 2, 3, 5, 6, 7] { step(&mut vm, &[0x50 + n]); }
+    for n in 0..8 { step(&mut vm, &[0x41, 0x50 + n]); }
+    step(&mut vm, &[0x6a, 0]);
+    step(&mut vm, &[0x48, 0x89, 0xe6]); // mov rsi, rsp
+    let delta = Expr::op(Opcode::IntSext, vec![exec.read_register(&vm.state_map, spec, reg("EDX"))], 8).unwrap();
+    exec.write_register(&mut vm.state_map, spec, reg("RAX"), delta.add_offset(pc as u128));
+    let target = step(&mut vm, &[0xff, 0xe0]); // jmp rax
+    assert!(!vm.is_init_complete(spec, target.as_deref()));
+    step(&mut vm, &[0x48, 0x81, 0xec, 0, 2, 0, 0]); // sub rsp, 0x200
+    assert!(!vm.is_init_complete(spec, None));
+    assert!(!vm.is_init_complete(spec, Some(&Expr::constant(pc as u128, 8))));
+    let target = step(&mut vm, &[0xff, 0xe0]);
+    assert!(vm.is_init_complete(spec, target.as_deref()));
+    step(&mut vm, &[0x50]); // push rax
+    let ret = step(&mut vm, &[0xc2, 0x10, 0]);
+    assert_eq!(ret, target);
+    assert!(vm.is_init_complete(spec, ret.as_deref()));
+    // 保存区中一个槽被重复的入口值替代，即使槽总数不变也不能通过。
+    let slot = initial.add_offset(16u128.wrapping_neg());
+    exec.write_memory(&mut vm.state_map, spec.default_space(), slot, Rc::new(Expr::Input(reg("RBX"))));
+    assert!(!vm.is_init_complete(spec, ret.as_deref()));
+}
+
+#[test]
+fn special_xchg_removes_locks_and_preserves_exchange() {
+    let pc = 0x14007ed1b;
+    let cs = Rc::new(disasm::new(Architecture::X64).unwrap());
+    let lifter = Rc::new(PcodeLifter::new(Architecture::X64).unwrap());
+    let image = Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap());
+    let mut function = PcodeFunction::new(pc, image, cs.clone(), lifter.clone());
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let exec = PcodeSymbolicExecutor;
+    // 无前缀 XCHG 内存形式同样隐式 LOCK；覆盖字节、32 位、64 位及显式前缀。
+    for (bytes, size, name) in [
+        (&[0x86, 0x03][..], 1, "AL"),
+        (&[0x87, 0x03][..], 4, "EAX"),
+        (&[0x48, 0x87, 0x03][..], 8, "RAX"),
+        (&[0xf0, 0x48, 0x87, 0x03][..], 8, "RAX"),
+    ] {
+        let ins = cs.disasm_count(bytes, pc, 1).unwrap();
+        let normal = function.lift_instruction(&ins[0], false).remove(0).pcode;
+        let userops = normal.ops.iter().filter(|op| op.opcode == Opcode::CallOther)
+            .map(|op| spec.pcode_ops().nth(op.inputs[0].offset as usize).unwrap()).collect::<Vec<_>>();
+        assert_eq!(userops, ["LOCK", "UNLOCK"]);
+        let lifted = function.lift_instruction(&ins[0], true);
+        let expected = normal.ops.into_iter().filter(|op| op.opcode != Opcode::CallOther).collect::<Vec<_>>();
+        assert_eq!(lifted[0].pcode.ops, expected, "只移除锁标记，交换操作必须原样保留");
+        let mut vm = VM_CONTEXT::default();
+        exec.write_register(&mut vm.state_map, spec, reg("RBX"), Expr::constant(0x1000, 8));
+        exec.write_register(&mut vm.state_map, spec, reg("RAX"), Expr::constant(0xffffffffffff1234, 8));
+        let address = Expr::constant(0x1000, 8);
+        let old_reg = exec.read_register(&vm.state_map, spec, reg(name));
+        exec.write_memory(&mut vm.state_map, spec.default_space(), address.clone(), Expr::constant(0x56, size));
+        assert_eq!(exec.updateIns(&mut vm.state_map, &lifted[0]).unwrap(), None);
+        assert_eq!(exec.read_register(&vm.state_map, spec, reg(name)).as_const(), Some(0x56));
+        assert_eq!(exec.read_memory(&vm.state_map, spec.default_space(), address, size), old_reg);
+        if size == 1 {
+            assert_eq!(exec.read_register(&vm.state_map, spec, reg("RAX")).as_const(), Some(0xffffffffffff1256));
+        }
+        println!("{}：交换结果正确", ins[0]);
+    }
+}
+
+#[test]
 fn jcc_updates_rip_from_current_flags() {
     let pc = 0x1400d78c3;
     let cs = disasm::new(Architecture::X64).unwrap();
@@ -176,7 +259,7 @@ fn execute_lifted_x64() {
         assert_eq!(vm.state_map[&StateKey::Memory { space: ram, address: stack, size: 8 }], ret);
         if bytes == [0xff, 0xd4] {
             let text = exec.format_state(&vm.state_map, spec);
-            assert_eq!(text, "MEM64[(RSP_init - 0x8)] = 0x1400018d2\nRIP = RSP_init\nRSP = (RSP_init - 0x8)");
+            assert_eq!(text, "MEM64[e0] = 0x1400018d2\nRIP = RSP_init\nRSP = e0\n\n表达式定义（eN 引用下列节点，运算名后的数字为位宽）：\ne0 = IntAdd64(RSP_init, 0xfffffffffffffff8)");
             println!("call rsp\n{text}");
         }
         assert_eq!(step(&mut vm, &[0xc3], false), Some(ret)); // ret
@@ -210,6 +293,125 @@ fn execute_lifted_x64() {
     ins.pcode.ops = vec![PcodeOp::new(Opcode::CallOther, None, vec![Varnode::constant(0, 4)])];
     let err = exec.updateIns(&mut vm.state_map, &ins).unwrap_err().to_string();
     assert!(err.contains("0x1400018d0:0") && err.contains(spec.pcode_ops().next().unwrap()), "{err}");
+}
+
+#[test]
+fn format_state_keeps_shared_expressions_as_references() {
+    let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let flag = Rc::new(Expr::FlagInput(reg("ZF")));
+    let mut address = Rc::new(Expr::Input(reg("RSP")));
+    // 只有 80 个条件节点，按树展开却会复制 2^80 份叶子。
+    for _ in 0..80 {
+        address = Rc::new(Expr::Ite { condition: flag.clone(), yes: address.clone(), no: address.clone() });
+    }
+    let memory = Rc::new(Expr::Memory { space: spec.default_space(), address: address.clone(), size: 8 });
+    let low = Rc::new(Expr::Extract { value: memory, offset: 0, size: 4 });
+    let pair = Rc::new(Expr::Concat { high: low.clone(), low });
+    let value = Rc::new(Expr::Op { opcode: Opcode::IntAdd, args: vec![pair, Expr::constant(1, 8)], size: 8 });
+    assert_eq!(value.depth(), 84);
+    let mut vm = VM_CONTEXT::default();
+    vm.state_map.insert(StateKey::Register(reg("RAX")), value);
+    // 内存键使用常量，避免在进入打印前触发此次未处理的地址表达式哈希问题。
+    vm.state_map.insert(StateKey::Memory { space: spec.default_space(), address: Expr::constant(0x1000, 8), size: 8 }, Expr::constant(0, 8));
+    let short = PcodeSymbolicExecutor.format_bindings(vm.state_map.iter(), spec, Some(16));
+    assert!(short.contains("depth=84, nodes=84, folded") && !short.contains(" = ite("));
+    assert!(short.contains("MEM64[0x1000] = 0x0"));
+    assert_eq!(vm.state_map.len(), 2);
+    let text = PcodeSymbolicExecutor.format_state(&vm.state_map, spec);
+    assert!(text.len() < 12_000, "共享节点不应展开成重复文本");
+    assert_eq!(text.matches(" = ite(").count(), 80);
+    assert_eq!(text.matches(" = MEM64_init[").count(), 1);
+    assert_eq!(text.matches(" = concat(").count(), 1);
+    assert_eq!(text.matches(" = IntAdd64(").count(), 1);
+    // 状态绑定及节点定义中的每个 eN 引用都必须能找到定义。
+    let definitions = text.lines().filter_map(|line| line.split_once(" = "))
+        .map(|(name, _)| name).filter(|name| name.starts_with('e')).collect::<std::collections::HashSet<_>>();
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(id) = token.strip_prefix('e') && !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+            assert!(definitions.contains(token), "缺少节点定义：{token}");
+        }
+    }
+}
+
+#[test]
+fn liveness_requires_overwrite_on_every_path_before_read() {
+    let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let (rax, rbx, rsp) = (reg("RAX"), reg("RBX"), reg("RSP"));
+    let exec = PcodeSymbolicExecutor;
+    let mut vm = VM_CONTEXT::default();
+    let state = &mut vm.state_map;
+    let copy = |out, arg| PcodeOp::new(Opcode::Copy, Some(out), vec![arg]);
+    let write = copy(rax, Varnode::constant(1, 8));
+    let skip = PcodeOp::new(Opcode::CBranch, None, vec![Varnode::constant(2, 8), reg("ZF")]);
+    exec.write_register(state, spec, rax, Expr::constant(42, 8));
+    for ops in [
+        vec![skip.clone(), write.clone()],
+        vec![copy(rbx, rax), write.clone()],
+        vec![copy(reg("AL"), Varnode::constant(1, 1))],
+        vec![PcodeOp::new(Opcode::BranchInd, None, vec![rbx]), write.clone()],
+    ] {
+        exec.eliminate_dead_state(state, spec, &ops);
+        assert_eq!(exec.read_register(state, spec, rax).as_const(), Some(42));
+    }
+    exec.eliminate_dead_state(state, spec, &[skip, write.clone(), write]);
+    assert!(state.is_empty());
+
+    let space = spec.default_space();
+    let ram = Varnode::constant(usize::from(space) as u64, 4);
+    let store = PcodeOp::new(Opcode::Store, None, vec![ram, rsp, rax]);
+    let stack = exec.read_register(state, spec, rsp);
+    exec.write_memory(state, space, stack.clone(), Expr::constant(123, 8));
+    let load = PcodeOp::new(Opcode::Load, Some(rax), vec![ram, rbx]);
+    exec.eliminate_dead_state(state, spec, &[load, store.clone()]);
+    assert_eq!(exec.read_memory(state, space, stack.clone(), 8).as_const(), Some(123));
+    exec.eliminate_dead_state(state, spec, &[PcodeOp::new(Opcode::Store, None, vec![ram, rsp, reg("AL")])]);
+    assert_eq!(state.len(), 1);
+    exec.eliminate_dead_state(state, spec, &[store]);
+    assert!(state.is_empty());
+}
+
+#[test]
+fn reassemble_aligned_stack_bytes_without_merging_unrelated_slices() {
+    let space = sleigh::SpaceId::from(2usize);
+    let sp = Rc::new(Expr::Input(Varnode::new(space, 0, 8)));
+    let other = Rc::new(Expr::Input(Varnode::new(space, 8, 8)));
+    let frame = sp.add_offset(0x2a8u128.wrapping_neg());
+    let low = Expr::op(Opcode::IntAnd, vec![Expr::extract(&frame, 0, 1), Expr::constant(0xf0, 1)], 1).unwrap();
+    // 模拟 unique 按小端逐字节读回，最低字节已被 AND 修改。
+    let rebuilt = (1..8).fold(low.clone(), |tail, i| Expr::concat(Expr::extract(&frame, i, 1), tail));
+    assert_eq!(rebuilt, Expr::concat(Expr::extract(&frame, 1, 7), low.clone()));
+    let (root, inner, mask, outer) = crate::symbolic::aligned_address(&rebuilt);
+    assert_eq!((root, inner as u64 as i64, mask, outer), (Some(&sp), -0x2a8, 15, 0));
+
+    let pair = Expr::concat(Expr::extract(&frame, 1, 1), low);
+    for high in [Expr::extract(&other, 2, 1), Expr::extract(&frame, 3, 1), Expr::extract(&frame, 1, 1)] {
+        let result = Expr::concat(high.clone(), pair.clone());
+        assert_eq!(Expr::extract(&result, 2, 1), high);
+        assert_eq!(Expr::extract(&result, 0, 2), pair);
+    }
+}
+
+#[test]
+fn aligned_stack_does_not_alias_distant_slots() {
+    let exec = PcodeSymbolicExecutor;
+    let mut vm = VM_CONTEXT::default();
+    let space = sleigh::SpaceId::from(1usize);
+    let sp = Rc::new(Expr::Input(Varnode::new(sleigh::SpaceId::from(2usize), 0, 8)));
+    let frame = sp.add_offset(0x2c0u128.wrapping_neg());
+    let low = Expr::op(Opcode::IntAnd, vec![Expr::extract(&frame, 0, 1), Expr::constant(0xf0, 1)], 1).unwrap();
+    let aligned = Expr::concat(Expr::extract(&frame, 1, 7), low);
+    let slot = sp.add_offset(0x38u128.wrapping_neg());
+    let dest = aligned.add_offset(0x18u128.wrapping_neg());
+    exec.write_memory(&mut vm.state_map, space, slot.clone(), Expr::constant(0x55, 8));
+    assert!(matches!(exec.read_memory(&vm.state_map, space, dest.clone(), 8).as_ref(), Expr::Memory { .. }));
+    exec.write_memory(&mut vm.state_map, space, dest.clone(), Expr::constant(0x1234, 8));
+    assert_eq!(exec.read_memory(&vm.state_map, space, slot, 8).as_const(), Some(0x55));
+    assert_eq!(exec.read_memory(&vm.state_map, space, dest, 8).as_const(), Some(0x1234));
+    assert!(matches!(exec.read_memory(&vm.state_map, space, Expr::constant(0x140007000, 8), 1).as_ref(), Expr::Ite { .. }));
 }
 
 #[test]

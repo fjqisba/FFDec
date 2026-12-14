@@ -74,7 +74,7 @@ impl PcodeSymbolicExecutor {
                 if *s != space { continue; }
                 if let Some(offset) = distance(&at, base) {
                     if offset < *len as u128 { return Expr::extract(value, offset as usize, 1); }
-                } else {
+                } else if !disjoint(&at, 1, base, *len) {
                     byte = select_alias(&at, base, value, byte);
                 }
             }
@@ -101,6 +101,8 @@ impl PcodeSymbolicExecutor {
                     }
                 }
                 false
+            } else if disjoint(base, *len, &address, size) {
+                true
             } else {
                 // 若 P == Q，旧键 P 的读取也必须看到后写入 Q 的值，与 HashMap 的遍历顺序无关。
                 *old = join_bytes((0..*len).map(|i| select_alias(&base.add_offset(i as u128), &address, &value, Expr::extract(old, i, 1))));
@@ -113,7 +115,7 @@ impl PcodeSymbolicExecutor {
 }
 
 // 地址运算按目标位宽回绕，包括跨地址空间末尾的部分读写。
-fn distance(address: &Rc<Expr>, base: &Rc<Expr>) -> Option<u128> {
+pub(super) fn distance(address: &Rc<Expr>, base: &Rc<Expr>) -> Option<u128> {
     let (a, x) = address.base_offset();
     let (b, y) = base.base_offset();
     assert_eq!(address.size(), base.size());
@@ -121,10 +123,84 @@ fn distance(address: &Rc<Expr>, base: &Rc<Expr>) -> Option<u128> {
     Some(x.wrapping_sub(y) & (u128::MAX >> (128 - address.size() * 8)))
 }
 
+// 将 (base + inner) & -align 再加 outer 表示为 (base, inner, align-1, outer)。
+// 对齐前的低位未知，不假定入口 RSP 已经对齐。常量的所有低位均已知。
+pub(crate) fn aligned_address(address: &Rc<Expr>) -> (Option<&Rc<Expr>>, u128, u128, u128) {
+    let (base, outer) = address.base_offset();
+    let Some(node) = base else { return (None, 0, u128::MAX, outer); };
+    let plain = (base, 0, 0, outer);
+    let (input, cleared) = match node.as_ref() {
+        Expr::Op { opcode: Opcode::IntAnd, args, size } => {
+            let Some(k) = args[1].as_const() else { return plain };
+            (&args[0], !k & (u128::MAX >> (128 - size * 8)))
+        }
+        // 写栈指针低字节时，SLEIGH 产生 concat(x[63:8], x[7:0] & 0xf0)。
+        Expr::Concat { high, low } => {
+            let Expr::Extract { value, offset, size } = high.as_ref() else { return plain };
+            let Expr::Op { opcode: Opcode::IntAnd, args, size: low_size } = low.as_ref() else { return plain };
+            let Expr::Extract { value: src, offset: 0, size: n } = args[0].as_ref() else { return plain };
+            if n != low_size || offset != n || size + n != value.size() || src != value { return plain; }
+            let Some(k) = args[1].as_const() else { return plain };
+            (value, !k & (u128::MAX >> (128 - n * 8)))
+        }
+        _ => return plain,
+    };
+    if !cleared.wrapping_add(1).is_power_of_two() { return plain; }
+    let (root, inner) = input.base_offset();
+    (root, inner, cleared, outer)
+}
+
+/// 只有证明两个半开区间完全不交才返回 true。差值按目标地址宽度回绕。
+pub(super) fn disjoint(a: &Rc<Expr>, len_a: usize, b: &Rc<Expr>, len_b: usize) -> bool {
+    let mask = u128::MAX >> (128 - a.size() * 8);
+    let (root_a, inner_a, align_a, outer_a) = aligned_address(a);
+    let (root_b, inner_b, align_b, outer_b) = aligned_address(b);
+    let (na, nb) = (len_a as u128, len_b as u128);
+    // 两边共同已知的低位必须能重合。也覆盖对齐地址和绝对地址的比较。
+    let common = align_a & align_b & mask;
+    if (outer_a.wrapping_sub(outer_b) & common) >= nb && (outer_b.wrapping_sub(outer_a) & common) >= na {
+        return true;
+    }
+    if root_a.is_none() || root_a != root_b { return false; }
+    // 同一基址下，对齐最多让起点后退 align-1 字节。比较包含所有余数的两个区间。
+    let x = inner_a.wrapping_add(outer_a);
+    let y = inner_b.wrapping_add(outer_b);
+    (x.wrapping_sub(y) & mask) >= align_a.saturating_add(nb)
+        && (y.wrapping_sub(x) & mask) >= align_b.saturating_add(na)
+}
+
 fn select_alias(at: &Rc<Expr>, base: &Rc<Expr>, value: &Rc<Expr>, mut byte: Rc<Expr>) -> Rc<Expr> {
     for i in 0..value.size() {
-        let equal = Expr::op(Opcode::IntEqual, vec![at.clone(), base.add_offset(i as u128)], 1).unwrap();
+        let address = base.add_offset(i as u128);
+        if disjoint(at, 1, &address, 1) { continue; }
+        let equal = Expr::op(Opcode::IntEqual, vec![at.clone(), address], 1).unwrap();
         byte = Expr::ite(equal, Expr::extract(value, i, 1), byte);
     }
     byte
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_ranges_match_all_stack_residues() {
+        // 在 8 位环形地址空间上枚举原始地址，独立检查区间判据，包括越过 0xff。
+        let sp = Rc::new(Expr::Input(Varnode::new(SpaceId::from(2usize), 0, 1)));
+        let aligned = Expr::op(Opcode::IntAnd, vec![sp.add_offset(0xf8), Expr::constant(0xf0, 1)], 1).unwrap();
+        for (na, nb) in [(1, 1), (4, 8), (8, 1), (8, 8)] {
+            for offset in 0..=255u8 {
+                let slot = aligned.add_offset(offset as u128);
+                let overlap = (0..=255u8).any(|s| {
+                    let start = (s.wrapping_sub(8) & 0xf0).wrapping_add(offset);
+                    (0..na).any(|i| (0..nb).any(|j| s.wrapping_add(i as u8) == start.wrapping_add(j as u8)))
+                });
+                assert_eq!(disjoint(&sp, na, &slot, nb), !overlap, "offset={offset}, na={na}, nb={nb}");
+                assert_eq!(disjoint(&slot, nb, &sp, na), !overlap);
+            }
+        }
+        let end = aligned.add_offset(0xfc);
+        assert!(disjoint(&end, 4, &Expr::constant(0, 1), 1));
+        assert!(!disjoint(&end, 5, &Expr::constant(0, 1), 1));
+    }
 }

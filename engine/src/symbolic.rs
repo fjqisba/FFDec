@@ -1,8 +1,10 @@
 //! 直接解释完成特殊 Lift 的 raw P-code。路径选择由 explore_cfg 决定。
 mod expr;
+mod liveness;
 mod storage;
 
 pub use expr::Expr;
+pub(crate) use storage::aligned_address;
 use crate::{StateKey, pcode::{LiftedInstruction, Opcode, Result, Varnode}};
 use sleigh::{SpaceId, SpaceType};
 use std::{collections::HashMap, rc::Rc};
@@ -11,17 +13,90 @@ use storage::join_bytes;
 pub struct PcodeSymbolicExecutor;
 
 impl PcodeSymbolicExecutor {
-    /// 只读展示当前路径的符号绑定，按名称排序，便于比较两次输出。
+    /// 只读展示当前路径的符号绑定，复合表达式用 eN 引用，后附完整节点定义。
     pub fn format_state(&self, state_map: &HashMap<StateKey, Rc<Expr>>, spec: &sleigh::CompiledSpec) -> String {
+        self.format_bindings(state_map.iter(), spec, None)
+    }
+
+    /// 传入 state_map.iter() 查看全部绑定，也可用 filter 选择目标。None 保留完整定义。
+    pub fn format_bindings<'a>(&self, bindings: impl Iterator<Item = (&'a StateKey, &'a Rc<Expr>)> + Clone,
+        spec: &sleigh::CompiledSpec, display_depth: Option<usize>) -> String {
+        // 只在本次打印中按指针识别共享节点，避免调用 Expr 的递归 Hash / Eq。
+        let mut ids = HashMap::new();
+        let mut nodes = Vec::new();
+        let mut pending = Vec::new();
+        for (key, value) in bindings.clone() {
+            pending.push(value.as_ref());
+            if let StateKey::Memory { address, .. } = key { pending.push(address.as_ref()); }
+        }
+        // 迭代遍历整个表达式图，不截断内容，也不递归展开共享子表达式。
+        while let Some(node) = pending.pop() {
+            if matches!(node, Expr::Const { .. } | Expr::Input(_) | Expr::FlagInput(_)) { continue; }
+            let std::collections::hash_map::Entry::Vacant(entry) = ids.entry(node as *const Expr) else { continue };
+            entry.insert(nodes.len());
+            nodes.push(node);
+            node.children(|child| pending.push(child));
+        }
+        let reference = |node: &Expr| match node {
+            Expr::Const { .. } | Expr::Input(_) | Expr::FlagInput(_) => node.format(spec),
+            _ => format!("e{}", ids[&(node as *const Expr)]),
+        };
+        let mut depths = HashMap::new();
+        let mut visible = vec![display_depth.is_none(); nodes.len()];
+        let mut summaries = HashMap::new();
+        let mut describe = |root: &'a Expr| {
+            let Some(limit) = display_depth else { return reference(root) };
+            let Some(&id) = ids.get(&(root as *const Expr)) else { return reference(root) };
+            let depth = root.depth_in(&mut depths);
+            let count = summaries.entry(id).or_insert_with(|| {
+                // 只统计可达的不同复合节点，折叠的根不妨碍其他绑定显示其共享子图。
+                let mut seen = std::collections::HashSet::new();
+                pending.push(root);
+                while let Some(node) = pending.pop() {
+                    let Some(&index) = ids.get(&(node as *const Expr)) else { continue };
+                    if !seen.insert(index) { continue; }
+                    if depth <= limit { visible[index] = true; }
+                    node.children(|child| pending.push(child));
+                }
+                seen.len()
+            });
+            let kind = match root {
+                Expr::Op { opcode, .. } => format!("{opcode:?}"),
+                Expr::Memory { .. } => "Memory".into(),
+                Expr::Extract { .. } => "Extract".into(),
+                Expr::Concat { .. } => "Concat".into(),
+                Expr::Ite { .. } => "Ite".into(),
+                _ => unreachable!(),
+            };
+            let folded = if depth > limit { ", folded" } else { "" };
+            format!("e{id} [{kind}, depth={depth}, nodes={count}{folded}]")
+        };
         let mut lines = Vec::new();
-        for (key, value) in state_map {
+        for (key, value) in bindings {
             let name = match key {
                 StateKey::Register(node) => expr::register_name(spec, *node),
-                StateKey::Memory { space, address, size } => format!("{}[{}]", expr::memory_name(spec, *space, *size), address.format(spec)),
+                StateKey::Memory { space, address, size } => format!("{}[{}]", expr::memory_name(spec, *space, *size), describe(address)),
             };
-            lines.push(format!("{name} = {}", value.format(spec)));
+            lines.push(format!("{name} = {}", describe(value)));
         }
         lines.sort_unstable();
+        if let Some(limit) = display_depth {
+            lines.push(format!("复合节点 {}，显示 {}，显示深度 {limit}，最大深度 {}", nodes.len(),
+                visible.iter().filter(|&&show| show).count(), depths.values().max().copied().unwrap_or(0)));
+        }
+        if visible.contains(&true) { lines.push("\n表达式定义（eN 引用下列节点，运算名后的数字为位宽）：".into()); }
+        for (id, node) in nodes.into_iter().enumerate() {
+            if !visible[id] { continue; }
+            let text = match node {
+                Expr::Memory { space, address, size } => format!("{}_init[{}]", expr::memory_name(spec, *space, *size), reference(address)),
+                Expr::Op { opcode, args, size } => format!("{opcode:?}{}({})", size * 8, args.iter().map(|arg| reference(arg)).collect::<Vec<_>>().join(", ")),
+                Expr::Extract { value, offset, size } => format!("{}[{}:{}]", reference(value), (offset + size) * 8 - 1, offset * 8),
+                Expr::Concat { high, low } => format!("concat({}, {})", reference(high), reference(low)),
+                Expr::Ite { condition, yes, no } => format!("ite({}, {}, {})", reference(condition), reference(yes), reference(no)),
+                _ => unreachable!(),
+            };
+            lines.push(format!("e{id} = {text}"));
+        }
         lines.join("\n")
     }
 
@@ -31,6 +106,7 @@ impl PcodeSymbolicExecutor {
         use Opcode::*;
         let spec = ins.decoded.spec();
         let ops = &ins.pcode.ops;
+        self.eliminate_dead_state(state_map, spec, ops);
         let pc_size = spec.spaces().find(|s| s.id == spec.default_space()).unwrap().address_size();
         let rip = spec.register("RIP").and_then(|r| spec.register_varnode(r.id));
         let fallthrough = Expr::constant(ins.decoded.next_address() as u128, pc_size);
