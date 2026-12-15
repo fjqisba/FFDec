@@ -111,6 +111,66 @@ fn handler_cfg_keeps_merge_and_loop_edges_without_requeuing() {
 }
 
 #[test]
+fn pop_vip_recovers_countdown_without_requeuing_the_loop() {
+    use HandlerSemantic::*;
+    let image = Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap());
+    let section = image.sections().unwrap().into_iter().find(|s| s.name() == ".text").unwrap();
+    let repeat = image.header().unwrap().image_base + section.virtual_address as u64;
+    let exit = repeat + 1;
+    let dispatch = repeat + 0x40;
+    let lifter = Rc::new(PcodeLifter::new(Architecture::X64).unwrap());
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let mut f = PcodeFunction::new(repeat, image.clone(), Rc::new(disasm::new(Architecture::X64).unwrap()), lifter.clone());
+    let exec = PcodeSymbolicExecutor { image };
+    let (vip, vsp, rip) = (reg("R9"), reg("R11"), reg("RIP"));
+    let frame = Expr::constant(0x1000,8);
+    let stack = Expr::constant(0x2000,8);
+    let ram = spec.default_space();
+    let mut vm = VM_CONTEXT { vip_reg: Some(vip), vsp_reg: Some(vsp), vm_phase: VM_PHASE::VM_HANDLER, ..Default::default() };
+    for (r,v) in [(vip,repeat),(vsp,0x2000),(rip,dispatch)] {
+        exec.write_register(&mut vm.state_map,spec,r,Expr::constant(v as u128,8));
+    }
+    let push = |offset| PushSlot {offset,size:8};
+    let pop = |offset| PopSlot {offset,size:8};
+    let imm = |value| PushImm {value,size:8};
+    // 用不同的槽、地址和计数值构造倒计数。由 d=n-1 的零判定位选择 base 或 base+1。
+    let ops = [
+        pop(8), imm(1), push(8), pop(16), push(16), push(16), Nor(8), Add(8),
+        PushVsp, Load(8), Nor(8), pop(24), PushImm {value:63,size:2},
+        imm(i64::MAX as u64), push(24), Add(8), push(24), Nor(8), imm(1<<63), Nand(8),
+        PushVsp, Load(8), Nor(8), Shr(8), imm(repeat), Add(8), pop(32), push(24), push(32), PopVip,
+    ];
+    let source = (ops.len() as u64-1,dispatch);
+    for (i,semantic) in ops.into_iter().enumerate() {
+        let successors = if semantic == PopVip { vec![] } else { vec![(i as u64+1,dispatch)] };
+        f.handler_cfg.insert((i as u64,dispatch),VM_Handler { semantic, successors, ..Default::default() });
+    }
+    let write = |vm:&mut VM_CONTEXT, addr:&Rc<Expr>, v:u64| exec.write_memory(&mut vm.state_map,ram,addr.clone(),Expr::constant(v as u128,8));
+    write(&mut vm,&frame.add_offset(16),7);
+    write(&mut vm,&frame.add_offset(32),repeat);
+    write(&mut vm,&stack,6);
+    let (slot,zero,terminal) = f.countdown_exit(source,&vm,&frame,repeat).unwrap();
+    assert_eq!((slot,zero),(16,exit));
+    assert_eq!(exec.read_memory(&terminal.state_map,ram,stack.clone(),8).as_const(),Some(0));
+    assert_eq!(exec.read_memory(&vm.state_map,ram,stack.clone(),8).as_const(),Some(6));
+    let mut q=VecDeque::new();
+    f.handler_cfg.insert((repeat,dispatch),VM_Handler::default());
+    f.AddTask(&mut q,Some(source),vm.clone(),&[]);
+    f.AddTask(&mut q,Some(source),terminal,&[]);
+    assert_eq!(q.len(),1);
+    assert_eq!(f.handler_cfg[&source].successors,[(repeat,dispatch),(exit,dispatch)]);
+    assert_eq!(f.read_rip(&q[0],&exec).as_const(),Some(dispatch as u128));
+    assert!(q[0].path_condition.is_none());
+    // 计数未传出、或下一 VIP 根本不受计数影响时，不得构造第二条边。
+    write(&mut vm,&stack,5);
+    assert!(f.countdown_exit(source,&vm,&frame,repeat).is_none());
+    write(&mut vm,&stack,6);
+    f.handler_cfg.get_mut(&(28,dispatch)).unwrap().semantic=imm(repeat);
+    assert!(f.countdown_exit(source,&vm,&frame,repeat).is_none());
+}
+
+#[test]
 fn handler_semantics_require_stack_and_data_flow_evidence() {
     use HandlerSemantic::*;
     let lifter = PcodeLifter::new(Architecture::X64).unwrap();

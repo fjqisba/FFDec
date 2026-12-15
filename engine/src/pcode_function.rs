@@ -3,6 +3,7 @@ use capstone::{arch::x86::{X86Insn, X86OperandType}, prelude::*};
 use crate::{Expr, PcodeSymbolicExecutor, StateKey, VM_CONTEXT, VM_PHASE, pe::Pe, pcode::{ContextDatabase, InstructionPcode, LiftedInstruction, Opcode, PcodeLifter, PcodeOp, Varnode}};
 
 mod handler_cfg;
+mod countdown;
 mod semantic;
 pub use semantic::HandlerSemantic;
 #[cfg(test)]
@@ -27,6 +28,8 @@ pub struct VM_Handler {
     pub successors: Vec<(u64, u64)>,
     /// 仅记录有条件的边。键与 successors 相同，条件引用符号执行的输入。
     pub successor_conditions: HashMap<(u64, u64), Rc<Expr>>,
+    /// POP_VIP 本轮的 (减一前计数槽偏移, 归零目标 VIP)，不是函数入口谓词。
+    pub countdown: Option<(u64, u64)>,
     /// 初始化分派到的首个 Handler，即使存在回边也能定位。
     pub is_entry: bool,
     /// 只有明确返回调用者才标记退出，未探索的节点也可能暂时没有后继。
@@ -390,15 +393,27 @@ impl PcodeFunction {
                         }
                         assert!(!branches.is_empty(), "当前路径无可行 VIP");
                     }
-                    let handler = self.handler_cfg.get_mut(&entry.unwrap()).unwrap();
+                    let mut semantic = HandlerSemantic::Unknown;
+                    let mut exit = None;
                     if let Some(vsp) = &entry_vsp {
-                        handler.semantic = HandlerSemantic::recognize(&handler_state_map, &vm, vsp, (vip, initial), memory_op, spec.default_space());
-                        if handler.semantic == HandlerSemantic::PopVip {
+                        semantic = HandlerSemantic::recognize(&handler_state_map, &vm, vsp, (vip, initial), memory_op, spec.default_space());
+                        if semantic == HandlerSemantic::PopVip {
                             vm.vsp_reg = vm.stack_register(&vsp.add_offset(8));
+                            if let Some(observed) = next.as_const() {
+                                exit = self.countdown_exit(entry.unwrap(), &vm, &entry_sp, observed as u64);
+                            }
                         }
                     }
+                    let handler = self.handler_cfg.get_mut(&entry.unwrap()).unwrap();
+                    handler.semantic = semantic;
+                    handler.countdown = exit.as_ref().map(|(slot, zero, _)| (*slot, *zero));
                     log::debug!("Handler 语义 {:#x}:{entry_address:#x}: {}", entry.unwrap().0, handler.semantic);
                     self.AddTask(tasks, entry, vm, &branches);
+                    // 两个局部去向都沿用父路径约束。归零分支仍由 AddTask 连边和按入口去重。
+                    if let Some((slot, zero, exit)) = exit {
+                        log::info!("POP_VIP 倒计数 frame+{slot:#x} 归零 → {zero:#x}:{dest:#x}");
+                        self.AddTask(tasks, entry, exit, &[]);
+                    }
                     return;
                 }
                 log::debug!("内部转移 {instruction}，RIP={dest:#x}，栈恢复={}", sp == entry_sp);

@@ -17,7 +17,7 @@ impl PcodeFunction {
             for &next in &h.successors {
                 let count = incoming.entry(next).or_insert(0);
                 *count += 1;
-                if *count > 1 || h.successors.len() != 1 || h.successor_conditions.contains_key(&next) || h.is_exit {
+                if *count > 1 || h.successors.len() != 1 || h.successor_conditions.contains_key(&next) || h.countdown.is_some() || h.is_exit {
                     leaders.insert(next);
                 }
             }
@@ -36,7 +36,9 @@ impl PcodeFunction {
             let tail = loop {
                 let h = &self.handler_cfg[&current];
                 write!(label, "0x{:X} : 0x{:X}  {}", current.0, current.1, h.semantic).unwrap();
-                if h.semantic == super::HandlerSemantic::PopVip {
+                if let Some((offset, _)) = h.countdown {
+                    write!(label, "  ; JCC (frame+0x{offset:X}) - 1").unwrap();
+                } else if h.semantic == super::HandlerSemantic::PopVip {
                     // 图角色与栈操作分开，后继数本身不能证明目标来自跳转表。
                     match h.successors.len() {
                         1 => label.push_str("  ; JMP"),
@@ -61,7 +63,10 @@ impl PcodeFunction {
             writeln!(dot, r#"  v{vip:X}_r{rip:X} [label="{label}", tooltip="{count} VM instructions"{style}];"#).unwrap();
             // 块尾的后继必为另一个块的入口或本块的回边；条件也从块尾读取。
             for &(v, r) in &tail.successors {
-                let style = if tail.successor_conditions.contains_key(&(v, r)) {
+                let style = if let Some((_, zero)) = tail.countdown {
+                    if v == zero { r##" [label="zero", color="#be4057", penwidth=1.6]"## }
+                    else { r##" [label="nonzero", color="#047857", penwidth=1.6]"## }
+                } else if tail.successor_conditions.contains_key(&(v, r)) {
                     r##" [color="#b45309", penwidth=1.6]"##
                 } else { "" };
                 writeln!(edges, "  v{vip:X}_r{rip:X} -> v{v:X}_r{r:X}{style};").unwrap();
