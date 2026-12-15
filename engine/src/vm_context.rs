@@ -22,16 +22,28 @@ pub enum VM_PHASE {
 
 /// 一条探索路径的符号状态。unique 只在 updateIns 内有效。
 #[allow(non_camel_case_types)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct VM_CONTEXT {
     pub state_map: HashMap<StateKey, Rc<Expr>>,
     /// 新建上下文从 VM_INIT_CONTEXT 开始。
     pub vm_phase: VM_PHASE,
     /// 虚拟指令指针所在寄存器，未唯一识别时为 None。
     pub vip_reg: Option<Varnode>,
+    /// 从入口到当前任务的分支约束；无条件路径为 None。
+    pub path_condition: Option<Rc<Expr>>,
 }
 
 impl VM_CONTEXT {
+    /// 始终以父路径为基础约束当前分支，不能把兄弟分支的谓词串在一起。
+    pub(crate) fn select_branch(&mut self, rip_reg: Varnode, (vip,rip): (u64,u64), condition: Option<&Rc<Expr>>) {
+        let Some(condition) = condition else { return };
+        let reg = self.vip_reg.unwrap();
+        self.state_map.insert(StateKey::Register(reg), Expr::constant(vip as u128, reg.size));
+        self.state_map.insert(StateKey::Register(rip_reg), Expr::constant(rip as u128, rip_reg.size));
+        // branch_targets 已在父路径上求交，直接复用边谓词，避免再次叠加相同约束。
+        self.path_condition = Some(condition.clone());
+    }
+
     /// 初始化时的 4 字节取数。只认有效地址与某个通用寄存器一致的情况，排除辅助索引。
     pub fn init_vip(&self, spec: &CompiledSpec, cs: &capstone::Capstone, mem: capstone::arch::x86::X86OpMem) -> Option<(Varnode, u64)> {
         use capstone::arch::x86::X86Reg;

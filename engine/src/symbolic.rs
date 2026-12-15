@@ -1,5 +1,6 @@
 //! 直接解释完成特殊 Lift 的 raw P-code。路径选择由 explore_cfg 决定。
 mod expr;
+mod branch;
 mod liveness;
 mod dag;
 mod storage;

@@ -1,5 +1,5 @@
 use ffdec::{FFDec, FFDecParams};
-use std::{path::PathBuf, sync::Arc};
+use std::path::{Path, PathBuf};
 
 fn main() {
     // 全局日志只在进程入口初始化一次，固定使用 Debug 级别，不读取 RUST_LOG。
@@ -19,4 +19,9 @@ fn main() {
 
     let mut ffdec = FFDec::new();
     ffdec.Go(params);
+    let function = ffdec.function.as_ref().unwrap();
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("temp_data/handler_cfg");
+    let prefix = directory.join(format!("handler_cfg_{:X}", function.entry_address));
+    let (dot, svg) = function.write_handler_cfg(prefix).expect("导出 Handler CFG 失败");
+    log::info!("Handler CFG：{} 条虚拟指令，{}，{}", function.handler_cfg.len(), dot.display(), svg.display());
 }

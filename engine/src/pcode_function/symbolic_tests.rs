@@ -2,6 +2,91 @@ use super::*;
 use crate::{Expr, StateKey, disasm::{self, Architecture}, pcode::PcodeOp};
 
 #[test]
+fn handler_cfg_keeps_merge_and_loop_edges_without_requeuing() {
+    let cs = Rc::new(disasm::new(Architecture::X64).unwrap());
+    let lifter = Rc::new(PcodeLifter::new(Architecture::X64).unwrap());
+    let image = Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap());
+    let mut function = PcodeFunction::new(0x1000, image, cs, lifter.clone());
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let (vip, rip) = (reg("R10"), reg("RIP"));
+    let task = |(v, r): (u64, u64)| {
+        let mut vm = VM_CONTEXT { vm_phase: VM_PHASE::VM_HANDLER, vip_reg: Some(vip), ..VM_CONTEXT::default() };
+        vm.state_map.insert(StateKey::Register(vip), Expr::constant(v as u128, 8));
+        vm.state_map.insert(StateKey::Register(rip), Expr::constant(r as u128, 8));
+        vm
+    };
+    let mut queue = VecDeque::new();
+    let (a, b, c, d) = ((1, 10), (2, 10), (1, 11), (3, 12));
+    function.AddTask(&mut queue, None, task(a), &[]);
+    queue.pop_front().unwrap();
+    // A 分叉到 B/C，B 和 C 同时指向 D，D 再回到 A 和自身。
+    let edge = |key| (key, Expr::constant(1,1));
+    function.AddTask(&mut queue, Some(a), task(b), &[edge(b), edge(c), edge(b)]);
+    for (source, expected) in [(b, task(b)), (c, task(c))] {
+        assert_eq!(queue.pop_front().unwrap().state_map, expected.state_map);
+        function.AddTask(&mut queue, Some(source), task(d), &[]);
+    }
+    assert_eq!(queue.pop_front().unwrap().state_map, task(d).state_map);
+    function.AddTask(&mut queue, Some(d), task(a), &[edge(a), edge(d)]);
+    assert!(queue.is_empty());
+    let graph = &function.handler_cfg;
+    assert_eq!(graph.len(), 4);
+    assert!(graph[&a].is_entry);
+    assert_eq!(graph[&a].successors, [b, c]);
+    assert_eq!(graph[&b].successors, [d]);
+    assert_eq!(graph[&c].successors, [d]);
+    assert_eq!(graph[&d].successors, [a, d]);
+
+    // 将 B 到 D 的路径延长，地址顺序故意与执行顺序不同；D 仍因汇合而另起一块。
+    let (e, f) = ((9, 10), (4, 10));
+    function.handler_cfg.get_mut(&b).unwrap().successors = vec![e];
+    function.handler_cfg.insert(e, VM_Handler { successors: vec![f], ..VM_Handler::default() });
+    function.handler_cfg.insert(f, VM_Handler { successors: vec![d], ..VM_Handler::default() });
+    let dot = function.handler_cfg_dot();
+    assert_eq!(dot.matches("[label=").count(), 4);
+    assert_eq!(dot.matches(" -> ").count(), 6);
+    assert!(dot.contains(r#"v2_rA [label="0x2 : 0xA\l0x9 : 0xA\l0x4 : 0xA\l""#));
+    for edge in ["v2_rA -> v3_rC", "v1_rB -> v3_rC", "v3_rC -> v1_rA", "v3_rC -> v3_rC"] {
+        assert!(dot.contains(edge), "丢失 CFG 边：{edge}");
+    }
+    let svg = graphviz_pure::render_dot(&dot, "dot", "svg").unwrap().into_output();
+    assert_eq!(svg.matches("class=\"node\"").count(), 4);
+    assert_eq!(svg.matches("class=\"edge\"").count(), 6);
+}
+
+#[test]
+fn vip_mask_and_indexed_table_keep_path_constraints() {
+    let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let mut image = Pe::new(std::env::current_exe().unwrap()).unwrap();
+    let section = image.sections().unwrap().into_iter().find(|s| s.name() == ".text").unwrap();
+    let base = image.header().unwrap().image_base;
+    let table = base + section.virtual_address as u64;
+    // 索引 0 和 2 共用一个目标，索引 3 在范围外。先求掩码分支，再带入读表。
+    image.patch(section.raw_offset, &[4,0,0,0, 8,0,0,0, 4,0,0,0, 12,0,0,0]).unwrap();
+    let x = Expr::extract(&Rc::new(Expr::Input(reg("RCX"))), 0, 4);
+    let valid = Expr::op(Opcode::IntLess, vec![x.clone(), Expr::constant(3,4)], 1).unwrap();
+    let valid = Expr::op(Opcode::IntZext, vec![valid], 8).unwrap();
+    let mask = Expr::op(Opcode::Int2Comp, vec![valid], 8).unwrap();
+    let vip = Expr::op(Opcode::IntAnd, vec![mask, Expr::constant(16,8)], 8).unwrap().add_offset(table as u128);
+    let solve = |v: &Expr, path| v.branch_targets(path, &image, reg("RSP"), spec.default_space());
+    let paths = solve(&vip, None);
+    assert_eq!(paths.iter().map(|p| p.0).collect::<Vec<_>>(), [table, table+16]);
+    let x = Expr::op(Opcode::IntZext, vec![x], 8).unwrap();
+    let offset = Expr::op(Opcode::IntLeft, vec![x.clone(), Expr::constant(2,1)], 8).unwrap();
+    let address = offset.add_offset(table as u128);
+    let load = Rc::new(Expr::Memory { space: spec.default_space(), address, size: 4 });
+    let target = Expr::op(Opcode::IntZext, vec![load], 8).unwrap().add_offset(base as u128);
+    let cases = solve(&target, Some(&paths[1].1));
+    assert_eq!(cases.iter().map(|p| p.0).collect::<Vec<_>>(), [base+4, base+8]);
+    let index = x.add_offset(table as u128);
+    let merged = solve(&index, Some(&cases[0].1));
+    assert_eq!(merged.iter().map(|p| p.0).collect::<Vec<_>>(), [table, table+2]);
+}
+
+#[test]
 fn init_vip_uses_the_effective_read_address() {
     let lifter = PcodeLifter::new(Architecture::X64).unwrap();
     let spec = lifter.specification();
@@ -120,7 +205,7 @@ fn special_xchg_removes_locks_and_preserves_exchange() {
         assert_eq!(userops, ["LOCK", "UNLOCK"]);
         let lifted = function.lift_instruction(&ins[0], true);
         let expected = normal.ops.into_iter().filter(|op| op.opcode != Opcode::CallOther).collect::<Vec<_>>();
-        assert_eq!(lifted[0].pcode.ops, expected, "只移除锁标记，交换操作必须原样保留");
+        assert!(lifted[0].pcode.ops.starts_with(&expected), "清高位之前必须先完成交换");
         let mut vm = VM_CONTEXT::default();
         exec.write_register(&mut vm.state_map, spec, reg("RBX"), Expr::constant(0x1000, 8));
         exec.write_register(&mut vm.state_map, spec, reg("RAX"), Expr::constant(0xffffffffffff1234, 8));
@@ -132,8 +217,32 @@ fn special_xchg_removes_locks_and_preserves_exchange() {
         assert_eq!(exec.read_memory(&vm.state_map, spec.default_space(), address, size), old_reg);
         if size == 1 {
             assert_eq!(exec.read_register(&vm.state_map, spec, reg("RAX")).as_const(), Some(0xffffffffffff1256));
+        } else {
+            assert_eq!(exec.read_register(&vm.state_map, spec, reg("RAX")).as_const(), Some(0x56));
         }
         println!("{}：交换结果正确", ins[0]);
+    }
+}
+
+#[test]
+fn shr_masked_count_preserves_or_sets_overflow_before_jg() {
+    let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
+    for (count, old, expected) in [(0x81, 0, 1), (0x20, 1, 1), (0x20, 0, 0)] {
+        let mut state = HashMap::new();
+        exec.write_register(&mut state, spec, reg("RAX"), Expr::constant(0xff, 8));
+        exec.write_register(&mut state, spec, reg("OF"), Expr::constant(old, 1));
+        let bytes = [0xc0, 0xe8, count]; // shr al, imm8
+        let ins = lifter.lift(&bytes, 0x1000, &spec.new_context()).unwrap();
+        exec.updateIns(&mut state, &ins[0]).unwrap();
+        assert_eq!(exec.read_register(&state, spec, reg("OF")).as_const(), Some(expected));
+        if count == 0x81 {
+            let jg = lifter.lift(&[0x7f, 0x10], 0x1003, &spec.new_context()).unwrap();
+            exec.updateIns(&mut state, &jg[0]).unwrap();
+            assert_eq!(exec.read_register(&state, spec, reg("RIP")).as_const(), Some(0x1005));
+        }
     }
 }
 

@@ -7,7 +7,7 @@ pub mod pcode_function;
 pub mod symbolic;
 pub mod vm_context;
 
-pub use pcode_function::PcodeFunction;
+pub use pcode_function::{PcodeFunction, VM_Handler};
 pub use symbolic::{Expr, PcodeSymbolicExecutor};
 pub use vm_context::{StateKey, VM_CONTEXT, VM_PHASE};
 

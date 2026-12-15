@@ -1,0 +1,318 @@
+//! 在 Handler 分派处把位向量转为有序二元决策图。同一个输入位总是同一个变量，
+//! 因而掩码、进位和 ITE 中对同一条件的多次引用不会产生不可能的组合。
+use super::Expr;
+use crate::{
+    pcode::{Opcode, Varnode},
+    pe::Pe,
+};
+use std::{collections::HashMap, rc::Rc};
+
+// 0/1 为布尔常量；其它编号仅在一次求解中有效。按位交错排列不同输入，便于处理加减进位。
+struct Bits<'a> {
+    image: &'a Pe,
+    rsp: Varnode,
+    ram: sleigh::SpaceId,
+    guard: usize,
+    inputs: Vec<Varnode>,
+    nodes: Vec<(usize, usize, usize)>,
+    unique: HashMap<(usize, usize, usize), usize>,
+    choices: HashMap<(usize, usize, usize), usize>,
+    values: HashMap<*const Expr, Vec<usize>>,
+}
+
+impl Bits<'_> {
+    fn node(&mut self, var: usize, lo: usize, hi: usize) -> usize {
+        if lo == hi {
+            return lo;
+        }
+        let key = (var, lo, hi);
+        *self.unique.entry(key).or_insert_with(|| {
+            self.nodes.push(key);
+            self.nodes.len() + 1
+        })
+    }
+
+    fn select(&mut self, c: usize, t: usize, f: usize) -> usize {
+        if c == 0 || t == f {
+            return f;
+        }
+        if c == 1 {
+            return t;
+        }
+        if t == 1 && f == 0 {
+            return c;
+        }
+        if let Some(&result) = self.choices.get(&(c, t, f)) {
+            return result;
+        }
+        let parts = [c, t, f].map(|i| if i < 2 { (usize::MAX, i, i) } else { self.nodes[i - 2] });
+        let var = parts.iter().map(|p| p.0).min().unwrap();
+        let [a, b, d] = std::array::from_fn(|i| {
+            let (v, lo, hi) = parts[i];
+            if v == var {
+                (lo, hi)
+            } else {
+                let id = [c, t, f][i];
+                (id, id)
+            }
+        });
+        let lo = self.select(a.0, b.0, d.0);
+        let hi = self.select(a.1, b.1, d.1);
+        let result = self.node(var, lo, hi);
+        self.choices.insert((c, t, f), result);
+        result
+    }
+
+    fn not(&mut self, x: usize) -> usize {
+        self.select(x, 0, 1)
+    }
+
+    fn xor(&mut self, a: usize, b: usize) -> usize {
+        let inv = self.not(b);
+        self.select(a, inv, b)
+    }
+
+    fn add(&mut self, a: &[usize], b: &[usize], sub: bool) -> (Vec<usize>, usize) {
+        let mut carry = sub as usize;
+        let result = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| {
+                let y = if sub { self.not(y) } else { y };
+                let diff = self.xor(x, y);
+                let bit = self.xor(diff, carry);
+                carry = self.select(diff, carry, x);
+                bit
+            })
+            .collect();
+        (result, carry)
+    }
+
+    // updateIns 对符号地址可能生成数百层逐字节栈别名。这里只处理形如
+    // ite(addr == stack_slot, ..., MEM_init[addr]) 的链，且必须证明每个可达地址只读。
+    fn table(&mut self, value: &Expr) -> Option<Vec<usize>> {
+        let mut tail = value;
+        let mut at = None;
+        while let Expr::Ite { condition, no, .. } = tail {
+            let Expr::Op { opcode: Opcode::IntEqual, args, .. } = condition.as_ref() else { return None };
+            if at.is_some_and(|prev: &Rc<Expr>| prev != &args[0]) {
+                return None;
+            }
+            let (root, _, _, _) = super::aligned_address(&args[1]);
+            if !matches!(root.map(Rc::as_ref), Some(Expr::Input(reg)) if *reg == self.rsp) {
+                return None;
+            }
+            at = Some(&args[0]);
+            tail = no;
+        }
+        let Expr::Memory { address, size, space } = tail else { return None };
+        if *space != self.ram || at.is_some_and(|prev| prev != address) {
+            return None;
+        }
+        let bits = self.bits(address);
+        let mut result = vec![0; size * 8];
+        for (va, g) in self.split(&bits, self.guard) {
+            let bytes = self
+                .image
+                .readonly_data_at_va(va, *size)
+                .unwrap()
+                .unwrap_or_else(|| panic!("分派读表地址 {va:#x} 不在只读映像内"));
+            for (i, bit) in result.iter_mut().enumerate() {
+                if bytes[i / 8] & (1 << (i % 8)) != 0 {
+                    *bit = self.select(g, 1, *bit);
+                }
+            }
+        }
+        Some(result)
+    }
+
+    fn bits(&mut self, value: &Expr) -> Vec<usize> {
+        use Opcode::*;
+        if let Some(v) = self.values.get(&(value as *const Expr)) {
+            return v.clone();
+        }
+        let n = value.size() * 8;
+        let result = match value {
+            Expr::Const { value, .. } => (0..n).map(|i| ((value >> i) & 1) as usize).collect(),
+            Expr::Input(reg) | Expr::FlagInput(reg) => {
+                let input = self.inputs.iter().position(|r| r == reg).unwrap_or_else(|| {
+                    self.inputs.push(*reg);
+                    self.inputs.len() - 1
+                });
+                (0..n)
+                    .map(|i| if i > 0 && matches!(value, Expr::FlagInput(_)) { 0 } else { self.node((i << 32) | input, 0, 1) })
+                    .collect()
+            }
+            Expr::Extract { value, offset, .. } => self.bits(value)[offset * 8..offset * 8 + n].to_vec(),
+            Expr::Concat { high, low } => {
+                let mut bits = self.bits(low);
+                bits.extend(self.bits(high));
+                bits
+            }
+            Expr::Ite { .. } | Expr::Memory { .. } if let Some(table) = self.table(value) => table,
+            Expr::Ite { condition, yes, no } => {
+                let c = self.bits(condition)[0];
+                let (t, f) = (self.bits(yes), self.bits(no));
+                (0..n).map(|i| self.select(c, t[i], f[i])).collect()
+            }
+            Expr::Memory { .. } => panic!("分派表达式依赖尚未解析的内存"),
+            Expr::Op { opcode, args, .. } => {
+                let mut a = self.bits(&args[0]);
+                let b = args.get(1).map(|v| self.bits(v)).unwrap_or_default();
+                let flag = |v| {
+                    let mut out = vec![0; n];
+                    out[0] = v;
+                    out
+                };
+                match opcode {
+                    IntZext | IntSext => {
+                        a.resize(n, if *opcode == IntSext { *a.last().unwrap() } else { 0 });
+                        a
+                    }
+                    IntNegate => a.into_iter().map(|v| self.not(v)).collect(),
+                    BoolNegate => flag(self.not(a[0])),
+                    Int2Comp => self.add(&vec![0; n], &a, true).0,
+                    IntAnd | BoolAnd => (0..n).map(|i| self.select(a[i], b[i], 0)).collect(),
+                    IntOr | BoolOr => (0..n).map(|i| self.select(a[i], 1, b[i])).collect(),
+                    IntXor | BoolXor => (0..n).map(|i| self.xor(a[i], b[i])).collect(),
+                    IntAdd | IntSub => self.add(&a, &b, *opcode == IntSub).0,
+                    IntMult => {
+                        let mut product = vec![0; n];
+                        for (i, &bit) in b.iter().enumerate() {
+                            if bit == 0 {
+                                continue;
+                            }
+                            let mut row = vec![0; n];
+                            for j in i..n {
+                                row[j] = self.select(bit, a[j - i], 0);
+                            }
+                            product = self.add(&product, &row, false).0;
+                        }
+                        product
+                    }
+                    IntLeft | IntRight | IntSRight => {
+                        let fill = if *opcode == IntSRight { a[n - 1] } else { 0 };
+                        let mut shift = 1;
+                        for bit in b {
+                            if bit != 0 {
+                                for j in 0..n {
+                                    let i = if *opcode == IntLeft { n - 1 - j } else { j };
+                                    let src = if *opcode == IntLeft { i.wrapping_sub(shift) } else { i + shift };
+                                    a[i] = self.select(bit, a.get(src).copied().unwrap_or(fill), a[i]);
+                                }
+                            }
+                            shift = (shift * 2).min(n);
+                        }
+                        a
+                    }
+                    IntEqual | IntNotEqual => {
+                        let mut equal = 1;
+                        for (&x, &y) in a.iter().zip(&b) {
+                            let diff = self.xor(x, y);
+                            equal = self.select(diff, 0, equal);
+                        }
+                        flag(if *opcode == IntEqual { equal } else { self.not(equal) })
+                    }
+                    IntLess | IntLessEqual | IntSLess | IntSLessEqual => {
+                        let mut less = matches!(opcode, IntLessEqual | IntSLessEqual) as usize;
+                        for (i, (&x, &y)) in a.iter().zip(&b).enumerate() {
+                            let diff = self.xor(x, y);
+                            let signed = i + 1 == a.len() && matches!(opcode, IntSLess | IntSLessEqual);
+                            less = self.select(diff, if signed { x } else { y }, less);
+                        }
+                        flag(less)
+                    }
+                    IntCarry => flag(self.add(&a, &b, false).1),
+                    IntSCarry | IntSBorrow => {
+                        let (sum, _) = self.add(&a, &b, *opcode == IntSBorrow);
+                        let i = a.len() - 1;
+                        let diff = self.xor(a[i], b[i]);
+                        let changed = self.xor(sum[i], a[i]);
+                        flag(if *opcode == IntSBorrow { self.select(diff, changed, 0) } else { self.select(diff, 0, changed) })
+                    }
+                    _ => panic!("分派条件暂不支持 {opcode:?}"),
+                }
+            }
+        };
+        self.values.insert(value, result.clone());
+        result
+    }
+
+    // 按输出位划分可行路径，不枚举输入空间。相同结果对应的输入自动归入同一组。
+    fn split(&mut self, bits: &[usize], guard: usize) -> Vec<(u64, usize)> {
+        // 在展开前证明地址落在镜像内，未约束的寄存器不能当作跳转表索引枚举。
+        assert_eq!(bits.len(), 64);
+        let h = self.image.header().unwrap();
+        let mut below = |bound: u64| {
+            let mut less = 0;
+            for (i, &b) in bits.iter().enumerate() {
+                less = if bound & (1 << i) == 0 { self.select(b, 0, less) } else { self.select(b, less, 1) };
+            }
+            less
+        };
+        let (lo, hi) = (below(h.image_base), below(h.image_base + u64::from(h.size_of_image)));
+        let inside = self.select(lo, 0, hi);
+        assert_eq!(self.select(inside, 0, guard), 0, "路径条件无法约束分派地址到镜像内");
+        let mut values = vec![(0, guard)];
+        for (i, &bit) in bits.iter().enumerate().rev() {
+            let mut next = Vec::new();
+            for (v, g) in values {
+                let lo = self.select(bit, 0, g);
+                let hi = self.select(bit, g, 0);
+                if lo != 0 {
+                    next.push((v, lo));
+                }
+                if hi != 0 {
+                    next.push((v | 1u64 << i, hi));
+                }
+            }
+            values = next;
+        }
+        values
+    }
+
+    // 将可达输入集合还原为原始寄存器上的谓词，避免后续 Handler 再解析读表别名。
+    fn predicate(&self, id: usize, memo: &mut HashMap<usize, Rc<Expr>>) -> Rc<Expr> {
+        if id < 2 {
+            return Expr::constant(id as u128, 1);
+        }
+        if let Some(expr) = memo.get(&id) {
+            return expr.clone();
+        }
+        let (var, lo, hi) = self.nodes[id - 2];
+        let reg = self.inputs[var & 0xffff_ffff];
+        let mask = Expr::constant(1 << (var >> 32), reg.size);
+        let bit = Expr::op(Opcode::IntAnd, vec![Rc::new(Expr::Input(reg)), mask], reg.size).unwrap();
+        let test = Expr::op(Opcode::IntNotEqual, vec![bit, Expr::constant(0, reg.size)], 1).unwrap();
+        let expr = Expr::ite(test, self.predicate(hi, memo), self.predicate(lo, memo));
+        memo.insert(id, expr.clone());
+        expr
+    }
+}
+
+impl Expr {
+    /// 输出条件已经包含父路径约束。相同目标的多个 case 共用一个谓词。
+    pub(crate) fn branch_targets(
+        &self,
+        path: Option<&Rc<Self>>,
+        image: &Pe,
+        rsp: Varnode,
+        ram: sleigh::SpaceId,
+    ) -> Vec<(u64, Rc<Self>)> {
+        let mut solver = Bits {
+            image,
+            rsp,
+            ram,
+            guard: 1,
+            inputs: Vec::new(),
+            nodes: Vec::new(),
+            unique: HashMap::new(),
+            choices: HashMap::new(),
+            values: HashMap::new(),
+        };
+        solver.guard = path.map_or(1, |p| solver.bits(p)[0]);
+        let value = solver.bits(self);
+        let mut memo = HashMap::new();
+        solver.split(&value, solver.guard).into_iter().map(|(v, g)| (v, solver.predicate(g, &mut memo))).collect()
+    }
+}

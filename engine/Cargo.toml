@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.96"
 
 [dependencies]
+graphviz-pure = "=1.2.0"
 capstone = { version = "=0.14.0", default-features = false, features = ["std", "full", "arch_arm", "arch_arm64", "arch_x86"] }
 env_logger = "=0.11.11"
 log = "=0.4.35"
