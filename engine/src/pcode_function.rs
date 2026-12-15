@@ -3,6 +3,8 @@ use capstone::{arch::x86::{X86Insn, X86OperandType}, prelude::*};
 use crate::{Expr, PcodeSymbolicExecutor, StateKey, VM_CONTEXT, VM_PHASE, pe::Pe, pcode::{ContextDatabase, InstructionPcode, LiftedInstruction, Opcode, PcodeLifter, PcodeOp, Varnode}};
 
 mod handler_cfg;
+mod semantic;
+pub use semantic::HandlerSemantic;
 #[cfg(test)]
 mod symbolic_tests;
 
@@ -17,6 +19,8 @@ const X86_JCC: [X86Insn; 16] = [
 #[allow(non_camel_case_types)]
 #[derive(Debug, Default)]
 pub struct VM_Handler {
+    /// 入口 (VIP, RIP) 对应的主操作，操作数不按 RIP 复用。
+    pub semantic: HandlerSemantic,
     /// 保留执行顺序、重复执行的指令和最后一条控制转移，允许直接查询 Capstone 详情。
     pub instructions: Vec<capstone::OwnedInsn<'static>>,
     /// 按发现顺序保存唯一后继，包括指向已探索节点的回边和汇合边。
@@ -105,6 +109,8 @@ impl PcodeFunction {
                         let complete = vm.is_init_complete(spec, target.as_deref());
                         log::debug!("VM_INIT_CONTEXT 检测 {instruction}，完成={complete}");
                         if complete {
+                            let rsp = spec.register_varnode(spec.register("RSP").unwrap().id).unwrap();
+                            vm.vsp_reg = vm.stack_register(&VM_CONTEXT::saved_base(rsp));
                             if let Some(vip) = vm.vip_reg {
                                 let reg = spec.registers().nth(usize::from(spec.register_at(vip).unwrap())).unwrap();
                                 log::info!("VM_INIT_CONTEXT {current_address:#x}，VIP={} ({:#x})",
@@ -236,6 +242,8 @@ impl PcodeFunction {
         let cf = spec.register_varnode(spec.register("CF").unwrap().id).unwrap();
         let zf = spec.register_varnode(spec.register("ZF").unwrap().id).unwrap();
         let entry_sp = executor.read_register(&vm.state_map, spec, rsp);
+        let entry_vsp = vm.vsp_reg.map(|reg| executor.read_register(&vm.state_map, spec, reg));
+        let mut memory_op = None;
         let entry_vip = vm.vip_reg.map(|reg| executor.read_register(&vm.state_map, spec, reg));
         // 执行后 VIP/RIP 已指向后继，当前节点始终使用出队时的入口。
         let entry = entry_vip.as_ref().map(|vip| (u64::try_from(vip.as_const().unwrap()).unwrap(), entry_address));
@@ -248,6 +256,9 @@ impl PcodeFunction {
         }
         let mut address = Some(entry_address);
         log::info!("开始探索 VM_HANDLER，入口 {entry_address:#x}");
+        if let (Some((vip, rip)), Some(vsp)) = (entry, vm.vsp_reg) {
+            log::debug!("Handler {vip:#x}:{rip:#x} VSP={}", spec.registers().nth(usize::from(spec.register_at(vsp).unwrap())).unwrap().name());
+        }
         while let Some(current_address) = address {
             let (instruction, mut next_address) = self.disassemble_instruction(current_address);
             let detail = self.disassembler.insn_detail(&instruction).expect("读取 Handler 指令详情失败");
@@ -261,6 +272,12 @@ impl PcodeFunction {
             let is_call_imm = is_x86_call && matches!(operand, Some(X86OperandType::Imm(_)));
             let is_jcc = x86.is_some() && X86_JCC.iter().any(|&cc| instruction.id().0 == cc as u32);
             log::debug!("VM_HANDLER {instruction}");
+
+            // 在写回和别名合并前取证；有多个候选的复合操作不能按单条传送识别。
+            if let (Some(x86), Some(vsp)) = (x86, &entry_vsp)
+                && let Some(op) = self.memory_effect(instruction.id(), x86, &vm, &handler_state_map, (&entry_sp, vsp), &executor) {
+                memory_op = Some(if memory_op.is_none() { op } else { HandlerSemantic::Unknown });
+            }
 
             // 同一份 IR 分别执行一次，局部目标用于判断分派，实际路径决定下一条指令。
             let lifted = self.lift_instruction(&instruction, true);
@@ -325,7 +342,11 @@ impl PcodeFunction {
                 if is_ret && let Some(Expr::Memory { space, address, size: 8 }) = transfer.as_deref()
                     && *space == spec.default_space() && address.as_ref() == &Expr::Input(rsp) {
                     log::info!("VM 退出 {instruction}，入口 {entry_address:#x}，返回调用者");
-                    if let Some(entry) = entry { self.handler_cfg.get_mut(&entry).unwrap().is_exit = true; }
+                    if let Some(entry) = entry {
+                        let handler = self.handler_cfg.get_mut(&entry).unwrap();
+                        handler.is_exit = true;
+                        handler.semantic = HandlerSemantic::Exit;
+                    }
                     return;
                 }
                 let dest = Self::transfer_address(instruction, transfer.as_deref(), spec);
@@ -369,6 +390,14 @@ impl PcodeFunction {
                         }
                         assert!(!branches.is_empty(), "当前路径无可行 VIP");
                     }
+                    let handler = self.handler_cfg.get_mut(&entry.unwrap()).unwrap();
+                    if let Some(vsp) = &entry_vsp {
+                        handler.semantic = HandlerSemantic::recognize(&handler_state_map, &vm, vsp, (vip, initial), memory_op, spec.default_space());
+                        if handler.semantic == HandlerSemantic::PopVip {
+                            vm.vsp_reg = vm.stack_register(&vsp.add_offset(8));
+                        }
+                    }
+                    log::debug!("Handler 语义 {:#x}:{entry_address:#x}: {}", entry.unwrap().0, handler.semantic);
                     self.AddTask(tasks, entry, vm, &branches);
                     return;
                 }

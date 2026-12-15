@@ -2,12 +2,13 @@
 mod expr;
 mod structural;
 mod branch;
+pub mod mba;
 mod liveness;
 mod dag;
 mod storage;
 
 pub use expr::Expr;
-pub(crate) use storage::aligned_address;
+pub(crate) use storage::{aligned_address, distance};
 use crate::{StateKey, pe::Pe, pcode::{LiftedInstruction, Opcode, Result, Varnode}};
 use sleigh::{SpaceId, SpaceType};
 use std::{collections::HashMap, rc::Rc};

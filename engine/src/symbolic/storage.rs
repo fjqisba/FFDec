@@ -133,7 +133,7 @@ impl PcodeSymbolicExecutor {
 }
 
 // 地址运算按目标位宽回绕，包括跨地址空间末尾的部分读写。
-pub(super) fn distance(address: &Rc<Expr>, base: &Rc<Expr>) -> Option<u128> {
+pub(crate) fn distance(address: &Rc<Expr>, base: &Rc<Expr>) -> Option<u128> {
     let (a, x) = address.base_offset();
     let (b, y) = base.base_offset();
     assert_eq!(address.size(), base.size());

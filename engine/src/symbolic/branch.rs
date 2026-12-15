@@ -8,10 +8,12 @@ use crate::{
 use std::{collections::HashMap, rc::Rc};
 
 // 0/1 为布尔常量；其它编号仅在一次求解中有效。按位交错排列不同输入，便于处理加减进位。
-struct Bits<'a> {
-    image: &'a Pe,
-    rsp: Varnode,
-    ram: sleigh::SpaceId,
+#[derive(Default)]
+pub(super) struct Bits<'a> {
+    // 纯位向量证明不依赖 PE；只有原来的分派分析允许读映像。
+    image: Option<(&'a Pe, Varnode, sleigh::SpaceId)>,
+    budget: Option<usize>,
+    exhausted: bool,
     guard: usize,
     inputs: Vec<Varnode>,
     nodes: Vec<(usize, usize, usize)>,
@@ -21,11 +23,28 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    pub(super) fn for_mba(budget: usize) -> Self {
+        Self { guard: 1, budget: Some(budget), ..Self::default() }
+    }
+
+    // 仅 MBA 请求有预算。耗尽时整个实例失效，所有面向 MBA 的查询都必须返回 None。
+    fn spend(&mut self) -> bool {
+        if let Some(left) = &mut self.budget {
+            if *left == 0 {
+                self.exhausted = true;
+                return false;
+            }
+            *left -= 1;
+        }
+        true
+    }
+
     fn node(&mut self, var: usize, lo: usize, hi: usize) -> usize {
         if lo == hi {
             return lo;
         }
         let key = (var, lo, hi);
+        if self.budget.is_some() && !self.unique.contains_key(&key) && !self.spend() { return 0; }
         *self.unique.entry(key).or_insert_with(|| {
             self.nodes.push(key);
             self.nodes.len() + 1
@@ -45,6 +64,7 @@ impl Bits<'_> {
         if let Some(&result) = self.choices.get(&(c, t, f)) {
             return result;
         }
+        if !self.spend() { return 0; }
         let parts = [c, t, f].map(|i| if i < 2 { (usize::MAX, i, i) } else { self.nodes[i - 2] });
         let var = parts.iter().map(|p| p.0).min().unwrap();
         let [a, b, d] = std::array::from_fn(|i| {
@@ -104,7 +124,14 @@ impl Bits<'_> {
         let width = a.len();
         assert_eq!(width, b.len());
         let nonzero = self.nonzero(&b);
-        assert_eq!(self.select(nonzero, 0, self.guard), 0, "可行路径上存在除数为零");
+        let invalid = self.select(nonzero, 0, self.guard);
+        if self.exhausted { return vec![0; width]; }
+        assert_eq!(invalid, 0, "可行路径上存在除数为零");
+        if self.image.is_none() && a==b {
+            let mut result=vec![0; width];
+            result[0]=usize::from(!remainder);
+            return result;
+        }
         let sa = if signed { a[width - 1] } else { 0 };
         let sb = if signed { b[width - 1] } else { 0 };
         let dividend = self.conditional_negate(a, sa);
@@ -133,6 +160,7 @@ impl Bits<'_> {
     // updateIns 对符号地址可能生成数百层逐字节栈别名。这里只处理形如
     // ite(addr == stack_slot, ..., MEM_init[addr]) 的链，且必须证明每个可达地址只读。
     fn table(&mut self, value: &Expr) -> Option<Vec<usize>> {
+        let (image, rsp, ram) = self.image?;
         let mut tail = value;
         let mut at = None;
         while let Expr::Ite { condition, no, .. } = tail {
@@ -141,21 +169,20 @@ impl Bits<'_> {
                 return None;
             }
             let (root, _, _, _) = super::aligned_address(&args[1]);
-            if !matches!(root.map(Rc::as_ref), Some(Expr::Input(reg)) if *reg == self.rsp) {
+            if !matches!(root.map(Rc::as_ref), Some(Expr::Input(reg)) if *reg == rsp) {
                 return None;
             }
             at = Some(&args[0]);
             tail = no;
         }
         let Expr::Memory { address, size, space } = tail else { return None };
-        if *space != self.ram || at.is_some_and(|prev| prev != address) {
+        if *space != ram || at.is_some_and(|prev| prev != address) {
             return None;
         }
         let bits = self.bits(address);
         let mut result = vec![0; size * 8];
         for (va, g) in self.split(&bits, self.guard) {
-            let bytes = self
-                .image
+            let bytes = image
                 .readonly_data_at_va(va, *size)
                 .unwrap()
                 .unwrap_or_else(|| panic!("分派读表地址 {va:#x} 不在只读映像内"));
@@ -200,6 +227,15 @@ impl Bits<'_> {
                 (0..n).map(|i| self.select(c, t[i], f[i])).collect()
             }
             Expr::Memory { .. } => panic!("分派表达式依赖尚未解析的内存"),
+            // 对乘积只取最低位时无需构建整个乘法器。模 2 的乘法即与运算。
+            Expr::Op { opcode: IntAnd, args, .. } if self.image.is_none() && args[1].as_const() == Some(1)
+                && let Expr::Op { opcode: IntMult, args: factors, .. } = args[0].as_ref() => {
+                let x = self.bits(&factors[0])[0];
+                let y = self.bits(&factors[1])[0];
+                let mut out = vec![0; n];
+                out[0] = self.select(x, y, 0);
+                out
+            }
             Expr::Op { opcode, args, .. } => {
                 let mut a = self.bits(&args[0]);
                 let b = args.get(1).map(|v| self.bits(v)).unwrap_or_default();
@@ -313,11 +349,63 @@ impl Bits<'_> {
         result
     }
 
+    // 以下操作只在一次 MBA 请求内共享 BDD 变量序。临时候选释放前清除指针索引。
+    pub(super) fn mba_guard(&mut self, condition: &Expr) -> Option<bool> {
+        let bits = self.bits(condition);
+        self.guard = self.nonzero(&bits);
+        self.values.clear();
+        (!self.exhausted).then_some(self.guard != 0)
+    }
+
+    pub(super) fn mba_nonzero(&mut self, value: &Expr) -> Option<bool> {
+        let bits = self.bits(value);
+        self.values.clear();
+        let nonzero = self.nonzero(&bits);
+        let invalid = self.select(nonzero, 0, self.guard);
+        (!self.exhausted).then_some(invalid == 0)
+    }
+
+    pub(super) fn mba_value(&mut self, expr: &Expr) -> Option<Vec<usize>> {
+        if self.exhausted { return None; }
+        let bits = self.bits(expr);
+        self.values.clear();
+        let result = bits.into_iter().map(|b| self.select(self.guard, b, 0)).collect();
+        (!self.exhausted).then_some(result)
+    }
+
+    // 至多两种输出：所有非常量位必须是同一谓词或其补集。返回条件及其两个实际字值。
+    pub(super) fn mba_choice(&mut self, bits: &[usize]) -> Option<(usize, u64, u64)> {
+        let p = *bits.iter().find(|&&b| b != 0 && b != self.guard).unwrap_or(&0);
+        let inv = self.select(p, 0, self.guard);
+        let (mut yes, mut no) = (0, 0);
+        for (i, &b) in bits.iter().enumerate() {
+            if b == 0 { continue; }
+            if b != self.guard && b != p && b != inv { return None; }
+            if b == self.guard || b == p { yes |= 1 << i; }
+            if b == self.guard || b == inv { no |= 1 << i; }
+        }
+        (!self.exhausted).then_some((p, yes, no))
+    }
+
+    // 从高位到低位逐个求可行边界，直接推导比较阈值，不枚举整个输入域。
+    pub(super) fn mba_bounds(&mut self, atom: &[usize], pred: usize) -> Option<[u64; 4]> {
+        let inv = self.select(pred, 0, self.guard);
+        let mut bounds = [0; 4];
+        for (out, (mut g, high)) in bounds.iter_mut().zip([(pred,false),(pred,true),(inv,false),(inv,true)]) {
+            for (i, &bit) in atom.iter().enumerate().rev() {
+                let preferred = if high { self.select(bit, g, 0) } else { self.select(bit, 0, g) };
+                if preferred != 0 { g = preferred; }
+                if high == (preferred != 0) { *out |= 1 << i; }
+            }
+        }
+        (!self.exhausted).then_some(bounds)
+    }
+
     // 按输出位划分可行路径，不枚举输入空间。相同结果对应的输入自动归入同一组。
     fn split(&mut self, bits: &[usize], guard: usize) -> Vec<(u64, usize)> {
         // 在展开前证明地址落在镜像内，未约束的寄存器不能当作跳转表索引枚举。
         assert_eq!(bits.len(), 64);
-        let h = self.image.header().unwrap();
+        let h = self.image.unwrap().0.header().unwrap();
         let mut below = |bound: u64| {
             let mut less = 0;
             for (i, &b) in bits.iter().enumerate() {
@@ -375,15 +463,9 @@ impl Expr {
         ram: sleigh::SpaceId,
     ) -> Vec<(u64, Rc<Self>)> {
         let mut solver = Bits {
-            image,
-            rsp,
-            ram,
+            image: Some((image, rsp, ram)),
             guard: 1,
-            inputs: Vec::new(),
-            nodes: Vec::new(),
-            unique: HashMap::new(),
-            choices: HashMap::new(),
-            values: HashMap::new(),
+            ..Bits::default()
         };
         if let Some(path) = path {
             let bits = solver.bits(path);
@@ -406,8 +488,8 @@ mod tests {
         let image = Pe::new(std::env::current_exe().unwrap()).unwrap();
         let space = sleigh::SpaceId::from(2usize);
         let mut solver = Bits {
-            image: &image, rsp: Varnode::new(space, 24, 8), ram: sleigh::SpaceId::from(1usize), guard: 1,
-            inputs: Vec::new(), nodes: Vec::new(), unique: HashMap::new(), choices: HashMap::new(), values: HashMap::new(),
+            image: Some((&image, Varnode::new(space, 24, 8), sleigh::SpaceId::from(1usize))), guard: 1,
+            ..Bits::default()
         };
         let x = Rc::new(Expr::Input(Varnode::new(space, 0, 1)));
         let y = Rc::new(Expr::Input(Varnode::new(space, 1, 1)));
@@ -446,8 +528,8 @@ mod tests {
         let x = Rc::new(Expr::Input(reg(0)));
         let y = Rc::new(Expr::Input(reg(1)));
         let mut solver = Bits {
-            image: &image, rsp: reg(2), ram: sleigh::SpaceId::from(1usize), guard: 1,
-            inputs: Vec::new(), nodes: Vec::new(), unique: HashMap::new(), choices: HashMap::new(), values: HashMap::new(),
+            image: Some((&image, reg(2), sleigh::SpaceId::from(1usize))), guard: 1,
+            ..Bits::default()
         };
         solver.bits(&x);
         let divisor = solver.bits(&y);

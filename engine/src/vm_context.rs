@@ -29,11 +29,31 @@ pub struct VM_CONTEXT {
     pub vm_phase: VM_PHASE,
     /// 虚拟指令指针所在寄存器，未唯一识别时为 None。
     pub vip_reg: Option<Varnode>,
+    /// 当前路径的虚拟栈指针，随分派发生寄存器轮转。
+    pub vsp_reg: Option<Varnode>,
     /// 从入口到当前任务的分支约束；无条件路径为 None。
     pub path_condition: Option<Rc<Expr>>,
 }
 
 impl VM_CONTEXT {
+    const SAVED_GPRS: [&'static str; 15] = ["RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"];
+    const SAVED_SLOTS: usize = Self::SAVED_GPRS.len() + 2;
+
+    /// 初始化保存区起点即首个 Handler 的 VSP。
+    pub(crate) fn saved_base(rsp: Varnode) -> Rc<Expr> {
+        Rc::new(Expr::Input(rsp)).add_offset(((Self::SAVED_SLOTS * 8) as u128).wrapping_neg())
+    }
+
+    /// 同一栈地址可能同时保存在临时寄存器中，只有唯一匹配时才认定新角色。
+    pub(crate) fn stack_register(&self, address: &Rc<Expr>) -> Option<Varnode> {
+        let mut regs = self.state_map.iter().filter_map(|(key, value)| match key {
+            StateKey::Register(reg) if reg.size == 8 && value == address => Some(*reg),
+            _ => None,
+        });
+        let first = regs.next()?;
+        regs.next().is_none().then_some(first)
+    }
+
     /// 始终以父路径为基础约束当前分支，不能把兄弟分支的谓词串在一起。
     pub(crate) fn select_branch(&mut self, rip_reg: Varnode, (vip,rip): (u64,u64), condition: Option<&Rc<Expr>>) {
         let Some(condition) = condition else { return };
@@ -84,11 +104,10 @@ impl VM_CONTEXT {
         }
 
         // 保存区由 15 个通用寄存器、打包的条件标志和一个零槽组成。
-        let names = ["RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"];
-        let regs = names.map(|name| spec.register(name).and_then(|r| spec.register_varnode(r.id)));
+        let regs = Self::SAVED_GPRS.map(|name| spec.register(name).and_then(|r| spec.register_varnode(r.id)));
         let initial = Rc::new(Expr::Input(rsp));
-        let slots = names.len() + 2;
-        let saved_base = initial.add_offset(((slots * 8) as u128).wrapping_neg());
+        let slots = Self::SAVED_SLOTS;
+        let saved_base = Self::saved_base(rsp);
         // 有一个通用寄存器保留了旧栈保存区的起点，实际 RSP 已切到新的工作栈。
         let (root, inner, _, outer) = crate::symbolic::aligned_address(stack);
         let highest_offset = inner.wrapping_add(outer) as u64 as i64;
@@ -112,7 +131,7 @@ impl VM_CONTEXT {
                 _ => flags = packed_entry_flags(spec, value),
             }
         }
-        saved == (1 << names.len()) - 1 && flags && zero
+        saved == (1 << regs.len()) - 1 && flags && zero
     }
 }
 

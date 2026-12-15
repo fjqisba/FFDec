@@ -96,18 +96,69 @@ fn handler_cfg_keeps_merge_and_loop_edges_without_requeuing() {
     // 将 B 到 D 的路径延长，地址顺序故意与执行顺序不同；D 仍因汇合而另起一块。
     let (e, f) = ((9, 10), (4, 10));
     function.handler_cfg.get_mut(&b).unwrap().successors = vec![e];
-    function.handler_cfg.insert(e, VM_Handler { successors: vec![f], ..VM_Handler::default() });
-    function.handler_cfg.insert(f, VM_Handler { successors: vec![d], ..VM_Handler::default() });
+    function.handler_cfg.insert(e, VM_Handler { semantic: HandlerSemantic::PushImm { value: 42, size: 4 }, successors: vec![f], ..VM_Handler::default() });
+    function.handler_cfg.insert(f, VM_Handler { semantic: HandlerSemantic::Add(4), successors: vec![d], ..VM_Handler::default() });
     let dot = function.handler_cfg_dot();
     assert_eq!(dot.matches("[label=").count(), 4);
     assert_eq!(dot.matches(" -> ").count(), 6);
-    assert!(dot.contains(r#"v2_rA [label="0x2 : 0xA\l0x9 : 0xA\l0x4 : 0xA\l""#));
+    assert!(dot.contains(r#"v2_rA [label="0x2 : 0xA  UNKNOWN\l0x9 : 0xA  PUSH_IMM.32 0x2A\l0x4 : 0xA  ADD.32\l""#));
     for edge in ["v2_rA -> v3_rC", "v1_rB -> v3_rC", "v3_rC -> v1_rA", "v3_rC -> v3_rC"] {
         assert!(dot.contains(edge), "丢失 CFG 边：{edge}");
     }
     let svg = graphviz_pure::render_dot(&dot, "dot", "svg").unwrap().into_output();
     assert_eq!(svg.matches("class=\"node\"").count(), 4);
     assert_eq!(svg.matches("class=\"edge\"").count(), 6);
+}
+
+#[test]
+fn handler_semantics_require_stack_and_data_flow_evidence() {
+    use HandlerSemantic::*;
+    let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+    let spec = lifter.specification();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let (sp, ip, rotated) = (reg("R11"), reg("R10"), reg("RBX"));
+    let vsp = Rc::new(Expr::Input(reg("RSP")));
+    let vip = Expr::constant(0x1000, 8);
+    let ram = spec.default_space();
+    let load = |offset, size| Rc::new(Expr::Memory { space: ram, address: vsp.add_offset(offset), size });
+    let mut vm = VM_CONTEXT { vip_reg: Some(ip), vsp_reg: Some(sp), ..Default::default() };
+    let mut local = HashMap::new();
+    let classify = |state: &VM_CONTEXT, map: &HashMap<_,_>| HandlerSemantic::recognize(map, state, &vsp, (ip, &vip), None, ram);
+
+    // 两个 8 位操作数各占一个 2 字节栈槽；不能把读同一位置两次也识别为双输入 NAND。
+    let op = |offset| {
+        let x = Expr::op(Opcode::IntNegate, vec![load(0,1)], 1).unwrap();
+        let y = Expr::op(Opcode::IntNegate, vec![load(offset,1)], 1).unwrap();
+        let or = Expr::op(Opcode::IntOr, vec![x,y], 1).unwrap();
+        Expr::op(Opcode::IntZext, vec![or], 2).unwrap()
+    };
+    let result = StateKey::Memory { space: ram, address: vsp.add_offset(2), size: 2 };
+    vm.state_map.insert(StateKey::Register(sp), vsp.add_offset(2));
+    local.insert(result.clone(), op(2));
+    assert_eq!(classify(&vm,&local), Nand(1));
+    local.insert(result, op(0));
+    assert_eq!(classify(&vm,&local), Unknown);
+
+    // 仅有常量写入和 VIP 步长，没有字节码读取证据，不应误判 PUSH_IMM。
+    local.clear();
+    let out = vsp.add_offset((-4i64) as u128);
+    let key = StateKey::Memory { space: ram, address: out.clone(), size: 4 };
+    vm.state_map.insert(StateKey::Register(sp), out);
+    vm.state_map.insert(StateKey::Register(ip), vip.add_offset(8));
+    vm.state_map.insert(key.clone(), Expr::constant(42,4));
+    local.insert(key.clone(), Expr::constant(42,4));
+    assert_eq!(classify(&vm,&local), Unknown);
+    local.insert(key, Rc::new(Expr::Memory { space: ram, address: Rc::new(Expr::Input(ip)), size: 4 }));
+    assert_eq!(classify(&vm,&local), PushImm { value: 42, size: 4 });
+
+    // 新栈顶的唯一持有者可成为下一任务的 VSP；有歧义时不能按 HashMap 顺序任选。
+    local.clear();
+    local.insert(StateKey::Register(ip), load(0,8));
+    vm.state_map.insert(StateKey::Register(rotated), vsp.add_offset(8));
+    assert_eq!(classify(&vm,&local), PopVip);
+    assert_eq!(vm.stack_register(&vsp.add_offset(8)), Some(rotated));
+    vm.state_map.insert(StateKey::Register(sp), vsp.add_offset(8));
+    assert_eq!(classify(&vm,&local), Unknown);
 }
 
 #[test]

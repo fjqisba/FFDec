@@ -35,7 +35,17 @@ impl PcodeFunction {
             let mut current = start;
             let tail = loop {
                 let h = &self.handler_cfg[&current];
-                write!(label, "0x{:X} : 0x{:X}\\l", current.0, current.1).unwrap();
+                write!(label, "0x{:X} : 0x{:X}  {}", current.0, current.1, h.semantic).unwrap();
+                if h.semantic == super::HandlerSemantic::PopVip {
+                    // 图角色与栈操作分开，后继数本身不能证明目标来自跳转表。
+                    match h.successors.len() {
+                        1 => label.push_str("  ; JMP"),
+                        2 => label.push_str("  ; JCC"),
+                        n if n > 2 => write!(label, "  ; MULTI ({n})").unwrap(),
+                        _ => {}
+                    }
+                }
+                label.push_str("\\l");
                 count += 1;
                 let [next] = h.successors.as_slice() else { break h };
                 if leaders.contains(next) || !visited.insert(*next) { break h; }
