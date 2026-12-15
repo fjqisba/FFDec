@@ -1,4 +1,4 @@
-//! 纯 Rust SLEIGH Lift。CALL、FLAGS 暂时保持 Ghidra 规范语义。
+//! SLEIGH 解码与标准 P-code 提升。特殊改写由 PcodeFunction 处理。
 use crate::disasm::Architecture;
 use std::path::Path;
 use sha2::{Digest, Sha256};
@@ -95,8 +95,6 @@ impl PcodeLifter {
         let decoded = sleigh::Decoder::new(&self.spec).decode_one(address, bytes, context)?;
         if decoded.is_empty() || decoded.len() > bytes.len() { return Err("指令被截断或长度无效".into()); }
         if decoded.len() as u64 - 1 > maximum - address { return Err("指令末尾地址溢出".into()); }
-        // 当前直接采用 SLEIGH 的平坦 P-code 类型，不引入重复 IR 容器。
-        // CALL、FLAGS 的二次改写由用户后续确定，不在此擅自改变语义。
         let pcode = decoded.pcode_ops()?;
         Ok(vec![LiftedInstruction { decoded, pcode }])
     }

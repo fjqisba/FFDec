@@ -72,6 +72,11 @@ impl Bits<'_> {
         self.select(a, inv, b)
     }
 
+    // ITE、路径条件和布尔 P-code 都以整个值非零为真，而非只取最低位。
+    fn nonzero(&mut self, bits: &[usize]) -> usize {
+        bits.iter().fold(0, |acc, &bit| self.select(bit, 1, acc))
+    }
+
     fn add(&mut self, a: &[usize], b: &[usize], sub: bool) -> (Vec<usize>, usize) {
         let mut carry = sub as usize;
         let result = a
@@ -86,6 +91,43 @@ impl Bits<'_> {
             })
             .collect();
         (result, carry)
+    }
+
+    fn conditional_negate(&mut self, bits: Vec<usize>, sign: usize) -> Vec<usize> {
+        if sign == 0 { return bits; }
+        let (neg, _) = self.add(&vec![0; bits.len()], &bits, true);
+        bits.iter().zip(neg).map(|(&x, y)| self.select(sign, y, x)).collect()
+    }
+
+    // 从最高位向下做恢复余数除法。多保留一位，避免比较前左移溢出。
+    fn div_rem(&mut self, a: Vec<usize>, b: Vec<usize>, signed: bool, remainder: bool) -> Vec<usize> {
+        let width = a.len();
+        assert_eq!(width, b.len());
+        let nonzero = self.nonzero(&b);
+        assert_eq!(self.select(nonzero, 0, self.guard), 0, "可行路径上存在除数为零");
+        let sa = if signed { a[width - 1] } else { 0 };
+        let sb = if signed { b[width - 1] } else { 0 };
+        let dividend = self.conditional_negate(a, sa);
+        let mut divisor = self.conditional_negate(b, sb);
+        divisor.push(0);
+        let mut quotient = vec![0; width];
+        let mut rem = vec![0; width + 1];
+        for i in (0..width).rev() {
+            rem.rotate_right(1);
+            rem[0] = dividend[i];
+            let (diff, no_borrow) = self.add(&rem, &divisor, true);
+            quotient[i] = no_borrow;
+            for (bit, sub) in rem.iter_mut().zip(diff) {
+                *bit = self.select(no_borrow, sub, *bit);
+            }
+        }
+        if remainder {
+            rem.pop();
+            self.conditional_negate(rem, sa)
+        } else {
+            let sign = self.xor(sa, sb);
+            self.conditional_negate(quotient, sign)
+        }
     }
 
     // updateIns 对符号地址可能生成数百层逐字节栈别名。这里只处理形如
@@ -133,7 +175,7 @@ impl Bits<'_> {
         }
         let n = value.size() * 8;
         let result = match value {
-            Expr::Const { value, .. } => (0..n).map(|i| ((value >> i) & 1) as usize).collect(),
+            Expr::Const { value, .. } => (0..n).map(|i| if i < 128 { ((value >> i) & 1) as usize } else { 0 }).collect(),
             Expr::Input(reg) | Expr::FlagInput(reg) => {
                 let input = self.inputs.iter().position(|r| r == reg).unwrap_or_else(|| {
                     self.inputs.push(*reg);
@@ -151,7 +193,9 @@ impl Bits<'_> {
             }
             Expr::Ite { .. } | Expr::Memory { .. } if let Some(table) = self.table(value) => table,
             Expr::Ite { condition, yes, no } => {
-                let c = self.bits(condition)[0];
+                let condition = self.bits(condition);
+                let c = self.nonzero(&condition);
+                if c < 2 { return self.bits(if c == 1 { yes } else { no }); }
                 let (t, f) = (self.bits(yes), self.bits(no));
                 (0..n).map(|i| self.select(c, t[i], f[i])).collect()
             }
@@ -170,12 +214,43 @@ impl Bits<'_> {
                         a
                     }
                     IntNegate => a.into_iter().map(|v| self.not(v)).collect(),
-                    BoolNegate => flag(self.not(a[0])),
+                    BoolNegate => {
+                        let bit = self.nonzero(&a);
+                        flag(self.not(bit))
+                    }
+                    BoolAnd | BoolOr | BoolXor => {
+                        let (x, y) = (self.nonzero(&a), self.nonzero(&b));
+                        flag(match opcode {
+                            BoolAnd => self.select(x, y, 0),
+                            BoolOr => self.select(x, 1, y),
+                            _ => self.xor(x, y),
+                        })
+                    }
                     Int2Comp => self.add(&vec![0; n], &a, true).0,
-                    IntAnd | BoolAnd => (0..n).map(|i| self.select(a[i], b[i], 0)).collect(),
-                    IntOr | BoolOr => (0..n).map(|i| self.select(a[i], 1, b[i])).collect(),
-                    IntXor | BoolXor => (0..n).map(|i| self.xor(a[i], b[i])).collect(),
+                    IntAnd => (0..n).map(|i| self.select(a[i], b[i], 0)).collect(),
+                    IntOr => (0..n).map(|i| self.select(a[i], 1, b[i])).collect(),
+                    IntXor => (0..n).map(|i| self.xor(a[i], b[i])).collect(),
                     IntAdd | IntSub => self.add(&a, &b, *opcode == IntSub).0,
+                    IntDiv | IntSDiv | IntRem | IntSRem => {
+                        self.div_rem(a, b, matches!(opcode, IntSDiv | IntSRem), matches!(opcode, IntRem | IntSRem))
+                    }
+                    PopCount | LzCount => {
+                        let mut count = vec![0; n];
+                        let mut leading = 1;
+                        for bit in a.into_iter().rev() {
+                            let mut carry = if *opcode == LzCount {
+                                leading = self.select(bit, 0, leading);
+                                leading
+                            } else { bit };
+                            for out in &mut count {
+                                if carry == 0 { break; }
+                                let old = *out;
+                                *out = self.xor(old, carry);
+                                carry = self.select(old, carry, 0);
+                            }
+                        }
+                        count
+                    }
                     IntMult => {
                         let mut product = vec![0; n];
                         for (i, &bit) in b.iter().enumerate() {
@@ -310,9 +385,98 @@ impl Expr {
             choices: HashMap::new(),
             values: HashMap::new(),
         };
-        solver.guard = path.map_or(1, |p| solver.bits(p)[0]);
+        if let Some(path) = path {
+            let bits = solver.bits(path);
+            solver.guard = solver.nonzero(&bits);
+            if solver.guard == 0 { return Vec::new(); }
+        }
         let value = solver.bits(self);
         let mut memo = HashMap::new();
         solver.split(&value, solver.guard).into_iter().map(|(v, g)| (v, solver.predicate(g, &mut memo))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitwise_rewrites_preserve_wrapping_sums() {
+        use Opcode::*;
+        let image = Pe::new(std::env::current_exe().unwrap()).unwrap();
+        let space = sleigh::SpaceId::from(2usize);
+        let mut solver = Bits {
+            image: &image, rsp: Varnode::new(space, 24, 8), ram: sleigh::SpaceId::from(1usize), guard: 1,
+            inputs: Vec::new(), nodes: Vec::new(), unique: HashMap::new(), choices: HashMap::new(), values: HashMap::new(),
+        };
+        let x = Rc::new(Expr::Input(Varnode::new(space, 0, 1)));
+        let y = Rc::new(Expr::Input(Varnode::new(space, 1, 1)));
+        let op = |opcode, a: &Rc<Expr>, b: &Rc<Expr>| Expr::op(opcode, vec![a.clone(), b.clone()], 1).unwrap();
+        let not_y = Expr::op(IntNegate, vec![y.clone()], 1).unwrap();
+        let and = op(IntAnd, &y, &x);
+        let or = op(IntOr, &x, &y);
+        let xor = op(IntXor, &x, &y);
+        let sum = op(IntAdd, &x, &y);
+        let doubled = op(IntLeft, &and, &Expr::constant(1,1));
+        let cases = [
+            (IntAdd, &or, and.clone(), &sum),
+            (IntAdd, &xor, doubled, &sum),
+            (IntOr, &and, op(IntAnd, &x, &not_y), &x),
+            (IntAnd, &or, op(IntOr, &not_y, &x), &x),
+            (IntXor, &xor, y.clone(), &x),
+        ];
+        // 原式绕过化简器构造，逐位比较决策图，覆盖所有输入以及溢出。
+        for (opcode, a, b, expected) in cases {
+            let raw = Expr::Op { opcode, args: vec![a.clone(), b.clone()], size: 1 };
+            let reduced = op(opcode, a, &b);
+            assert_eq!(&reduced, expected);
+            assert_eq!(op(opcode, &b, a), reduced);
+            solver.values.clear();
+            assert_eq!(solver.bits(&raw), solver.bits(&reduced));
+        }
+        // 互补的变量不一致时不允许消项。
+        assert_ne!(op(IntOr, &and, &op(IntAnd, &y, &not_y)), x);
+    }
+
+    #[test]
+    fn byte_operations_match_native_arithmetic() {
+        use Opcode::*;
+        let image = Pe::new(std::env::current_exe().unwrap()).unwrap();
+        let reg = |offset| Varnode::new(sleigh::SpaceId::from(2usize), offset, 1);
+        let x = Rc::new(Expr::Input(reg(0)));
+        let y = Rc::new(Expr::Input(reg(1)));
+        let mut solver = Bits {
+            image: &image, rsp: reg(2), ram: sleigh::SpaceId::from(1usize), guard: 1,
+            inputs: Vec::new(), nodes: Vec::new(), unique: HashMap::new(), choices: HashMap::new(), values: HashMap::new(),
+        };
+        solver.bits(&x);
+        let divisor = solver.bits(&y);
+        solver.guard = solver.nonzero(&divisor);
+        // 同时持有所有被求值的节点，保证求解器记录的 DAG 地址在本次测试中一直有效。
+        let expressions = [IntDiv, IntRem, IntSDiv, IntSRem, PopCount, LzCount].map(|op| {
+            let args = if matches!(op, PopCount | LzCount) { vec![x.clone()] } else { vec![x.clone(), y.clone()] };
+            Expr::op(op, args, 1).unwrap()
+        });
+        let results = expressions.each_ref().map(|e| solver.bits(e));
+        for a in 0..=255u8 {
+            for b in 1..=255u8 {
+                let expected = [a / b, a % b, (a as i8).wrapping_div(b as i8) as u8, (a as i8).wrapping_rem(b as i8) as u8,
+                    a.count_ones() as u8, a.leading_zeros() as u8];
+                let actual = results.each_ref().map(|bits| {
+                    let mut value = 0u8;
+                    for (i, &root) in bits.iter().enumerate() {
+                        let mut id = root;
+                        while id >= 2 {
+                            let (var, lo, hi) = solver.nodes[id-2];
+                            let input = [a,b][var & 0xffff_ffff];
+                            id = if input & (1 << (var >> 32)) != 0 { hi } else { lo };
+                        }
+                        value |= (id as u8) << i;
+                    }
+                    value
+                });
+                assert_eq!(actual, expected, "a={a}, b={b}");
+            }
+        }
     }
 }

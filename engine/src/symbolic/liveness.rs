@@ -18,6 +18,26 @@ impl PcodeSymbolicExecutor {
         if ops.iter().any(|op| matches!(op.opcode, CallOther | MultiEqual | Indirect | CpoolRef | New | SegmentOp)) { return; }
         let has_store = ops.iter().any(|op| op.opcode == Store || op.output.is_some_and(|out|
             spec.spaces().any(|s| s.id == out.space && matches!(s.space().ty, SpaceType::Ram | SpaceType::Rom))));
+        // 无分支、无内存写时，只有本条指令的输出寄存器可能失活，不必遍历整张状态表。
+        // 先确认输出没有跨越多个根寄存器，遇到跨根写入仍走下面的逐键分析。
+        if !has_store && !ops.iter().any(|op| matches!(op.opcode, Branch | CBranch | BranchInd | Call | CallInd | Return)) {
+            let mut spanning = false;
+            for (i, op) in ops.iter().enumerate() {
+                let Some(out) = op.output else { continue };
+                if !spec.spaces().any(|s| s.id == out.space && matches!(s.space().ty, SpaceType::Register)) { continue; }
+                if out.size > 1 && spec.enclosing_register(out).is_none() {
+                    spanning = true;
+                    break;
+                }
+                // state 只保存根寄存器。首次接触就完整写入、且写入本身不读取旧值才可删除。
+                if op.inputs.iter().any(|&v| overlaps(v, out)) || ops[..i].iter().any(|prev|
+                    prev.output.is_some_and(|v| overlaps(v, out)) || prev.inputs.iter().any(|&v| overlaps(v, out))) {
+                    continue;
+                }
+                state.remove(&StateKey::Register(out));
+            }
+            if !spanning { return; }
+        }
         // 只有常量或尚未改写的寄存器能在执行前确定地址。其余访问留给实际执行。
         let mut accesses = HashMap::new();
         for (i, op) in ops.iter().enumerate() {

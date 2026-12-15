@@ -2,24 +2,9 @@
 use super::{Expr, PcodeSymbolicExecutor, expr};
 use crate::StateKey;
 use sleigh::CompiledSpec;
-use std::{collections::HashMap, fmt::Write, path::{Path, PathBuf}, rc::Rc};
+use std::{collections::HashMap, fmt::Write, rc::Rc};
 
 impl PcodeSymbolicExecutor {
-    pub(crate) fn write_state_svg(&self, state: &HashMap<StateKey, Rc<Expr>>, spec: &CompiledSpec, stage: &str, address: u64) -> PathBuf {
-        let limit = match std::env::var("FFDEC_STATE_DEPTH").as_deref() {
-            Ok("full") => None,
-            Ok(n) => Some(n.parse().expect("FFDEC_STATE_DEPTH 应为非负整数或 full")),
-            Err(std::env::VarError::NotPresent) => Some(32),
-            Err(e) => panic!("读取 FFDEC_STATE_DEPTH 失败，{e}"),
-        };
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("temp_data/state_dag");
-        std::fs::create_dir_all(&directory).expect("无法创建状态图目录");
-        let file = directory.join(format!("{stage}_{address:X}.svg"));
-        let svg = self.bindings_svg(state, spec, &format!("{}  /  {address:#x}", stage.to_uppercase()), limit);
-        std::fs::write(&file, svg).expect("写入状态 DAG 失败");
-        file
-    }
-
     /// 深度只控制视图，所有表达式都保留在文件内，可从任一节点继续查看。
     pub fn bindings_svg(&self, state: &HashMap<StateKey, Rc<Expr>>, spec: &CompiledSpec, title: &str, limit: Option<usize>) -> String {
         let mut nodes = Vec::new();

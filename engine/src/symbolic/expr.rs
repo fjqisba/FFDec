@@ -3,7 +3,7 @@ use sleigh::{CompiledSpec, SpaceId};
 use std::{collections::HashMap, rc::Rc};
 
 /// 与 Varnode 一致，宽度和切片偏移都按字节计。所有节点表示求值时的值。
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Eq)]
 pub enum Expr {
     Const { value: u128, size: usize },
     Input(Varnode),
@@ -61,20 +61,80 @@ impl Expr {
         depths[&(self as *const Expr)]
     }
 
-    /// 显示当前值，入口符号与同名寄存器的当前值用 _init 区分。
+    /// 错误消息不展开复杂子图。单个输入和内存等浅层目标仍直接显示。
+    pub(crate) fn summary(&self, spec: &CompiledSpec) -> String {
+        let depth = self.depth();
+        if depth <= 1 { return self.format(spec); }
+        let root = match self {
+            Self::Op { opcode, .. } => format!("{opcode:?}"),
+            Self::Ite { .. } => "ite".into(),
+            Self::Memory { .. } => "memory".into(),
+            Self::Concat { .. } => "concat".into(),
+            Self::Extract { .. } => "extract".into(),
+            _ => unreachable!(),
+        };
+        format!("{root} [depth={depth}]")
+    }
+
+    /// 共享子图只定义一次；非共享的小表达式仍以内联形式显示。
     pub fn format(&self, spec: &CompiledSpec) -> String {
+        use std::{collections::HashSet, ptr};
+        if matches!(self, Self::Input(_) | Self::FlagInput(_) | Self::Const { .. }) {
+            return self.format_node(spec, |_| unreachable!());
+        }
+        let mut stack = vec![(self, false)];
+        let mut refs = HashSet::new();
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some((node, done)) = stack.pop() {
+            if done {
+                order.push(node);
+            } else if !seen.insert(ptr::from_ref(node)) {
+                if !matches!(node, Self::Input(_) | Self::FlagInput(_) | Self::Const { .. }) {
+                    refs.insert(ptr::from_ref(node));
+                }
+            } else {
+                stack.push((node, true));
+                node.children(|child| stack.push((child, false)));
+            }
+        }
+        let mut names: HashMap<*const Self, String> = HashMap::new();
+        let mut lines = Vec::new();
+        for node in order {
+            let id = ptr::from_ref(node);
+            let text = node.format_node(spec, |child| {
+                let key = ptr::from_ref(child);
+                if refs.contains(&key) || matches!(child, Self::Input(_) | Self::FlagInput(_) | Self::Const { .. }) {
+                    names[&key].clone()
+                } else {
+                    names.remove(&key).unwrap()
+                }
+            });
+            if refs.contains(&id) {
+                let name = format!("e{}", lines.len());
+                lines.push(format!("{name} = {text}"));
+                names.insert(id, name);
+            } else {
+                names.insert(id, text);
+            }
+        }
+        lines.insert(0, names.remove(&ptr::from_ref(self)).unwrap());
+        lines.join("\n")
+    }
+
+    fn format_node(&self, spec: &CompiledSpec, mut show: impl FnMut(&Self) -> String) -> String {
         use Opcode::*;
         match self {
             Self::Const { value, .. } => format!("{value:#x}"),
             Self::Input(v) | Self::FlagInput(v) => format!("{}_init", register_name(spec, *v)),
-            Self::Memory { space, address, size } => format!("{}_init[{}]", memory_name(spec, *space, *size), address.format(spec)),
-            Self::Extract { value, offset, size } => format!("{}[{}:{}]", value.format(spec), (offset + size) * 8 - 1, offset * 8),
-            Self::Concat { high, low } => format!("concat({}, {})", high.format(spec), low.format(spec)),
-            Self::Ite { condition, yes, no } => format!("ite({}, {}, {})", condition.format(spec), yes.format(spec), no.format(spec)),
-            Self::Op { opcode: BoolNegate, args, .. } => format!("!{}", args[0].format(spec)),
+            Self::Memory { space, address, size } => format!("{}_init[{}]", memory_name(spec, *space, *size), show(address)),
+            Self::Extract { value, offset, size } => format!("{}[{}:{}]", show(value), (offset + size) * 8 - 1, offset * 8),
+            Self::Concat { high, low } => format!("concat({}, {})", show(high), show(low)),
+            Self::Ite { condition, yes, no } => format!("ite({}, {}, {})", show(condition), show(yes), show(no)),
+            Self::Op { opcode: BoolNegate, args, .. } => format!("!{}", show(&args[0])),
             Self::Op { opcode, args, size } => {
                 if *opcode == IntAdd && *size <= 16 && let Some(k) = args[1].as_const() && signed(k, *size) < 0 {
-                    return format!("({} - {:#x})", args[0].format(spec), signed(k, *size).unsigned_abs());
+                    return format!("({} - {:#x})", show(&args[0]), signed(k, *size).unsigned_abs());
                 }
                 let symbol = match opcode {
                     IntAdd => "+", IntSub => "-", IntMult => "*", IntAnd => "&", IntOr => "|", IntXor => "^",
@@ -82,11 +142,11 @@ impl Expr {
                     IntLess => "<", IntLessEqual => "<=", IntSLess => "s<", IntSLessEqual => "s<=",
                     BoolAnd => "&&", BoolOr => "||", BoolXor => "^^",
                     _ => {
-                        let operands = args.iter().map(|a| a.format(spec)).collect::<Vec<_>>().join(", ");
+                        let operands = args.iter().map(|a| show(a)).collect::<Vec<_>>().join(", ");
                         return format!("{opcode:?}{}({operands})", size * 8);
                     }
                 };
-                format!("({} {symbol} {})", args[0].format(spec), args[1].format(spec))
+                format!("({} {symbol} {})", show(&args[0]), show(&args[1]))
             }
         }
     }
@@ -200,32 +260,62 @@ impl Expr {
     /// 返回可能为 1 的位，只有掩码外的位才能断定为零。未知运算保守地保留全部位。
     fn possible_ones(&self) -> u128 {
         use Opcode::*;
-        let all = mask(self.size());
-        match self {
-            Self::Const { value, .. } => *value,
-            Self::FlagInput(_) => 1,
-            Self::Op { opcode: IntEqual | IntNotEqual | IntLess | IntLessEqual | IntSLess | IntSLessEqual
-                | IntCarry | IntSCarry | IntSBorrow | BoolNegate | BoolAnd | BoolOr | BoolXor
-                | FloatEqual | FloatNotEqual | FloatLess | FloatLessEqual | FloatNan, .. } => 1,
-            Self::Ite { yes, no, .. } => yes.possible_ones() | no.possible_ones(),
-            Self::Op { opcode: IntAnd, args, .. } => args[1].as_const().unwrap_or(all) & args[0].possible_ones(),
-            Self::Op { opcode: IntOr, args, .. } => args[0].possible_ones() | args[1].possible_ones(),
-            Self::Op { opcode: IntZext, args, .. } => args[0].possible_ones(),
-            Self::Op { opcode: IntLeft, args, .. } => {
-                let Some(n) = args[1].as_const() else { return all; };
-                if n >= 128 { 0 } else { (args[0].possible_ones() << n) & all }
+        // 只访问影响掩码的输入。例如 ITE 无需追溯条件，比较结果也无需展开操作数。
+        let mut masks = HashMap::new();
+        let mut stack = Vec::new();
+        let mut node = self;
+        loop {
+            let inputs = match node {
+                Self::Ite { yes, no, .. } => [Some(yes), Some(no)],
+                Self::Op { opcode: IntOr, args, .. } => [Some(&args[0]), Some(&args[1])],
+                Self::Op { opcode: IntAnd | IntZext, args, .. } => [Some(&args[0]), None],
+                Self::Op { opcode: IntLeft, args, .. } if args[1].as_const().is_some() => [Some(&args[0]), None],
+                _ => [None, None],
+            };
+            if let Some(child) = inputs.into_iter().flatten().find(|v| !masks.contains_key(&Rc::as_ptr(v))) {
+                stack.push(node);
+                node = child;
+                continue;
             }
-            _ => all,
+            let bits = |v: &Rc<Self>| masks[&Rc::as_ptr(v)];
+            let result = match node {
+                Self::Const { value, .. } => *value,
+                Self::FlagInput(_) => 1,
+                Self::Op { opcode: IntEqual | IntNotEqual | IntLess | IntLessEqual | IntSLess | IntSLessEqual
+                    | IntCarry | IntSCarry | IntSBorrow | BoolNegate | BoolAnd | BoolOr | BoolXor
+                    | FloatEqual | FloatNotEqual | FloatLess | FloatLessEqual | FloatNan, .. } => 1,
+                Self::Ite { yes, no, .. } => bits(yes) | bits(no),
+                Self::Op { opcode: IntAnd, args, size } => args[1].as_const().unwrap_or_else(|| mask(*size)) & bits(&args[0]),
+                Self::Op { opcode: IntOr, args, .. } => bits(&args[0]) | bits(&args[1]),
+                Self::Op { opcode: IntZext, args, .. } => bits(&args[0]),
+                Self::Op { opcode: IntLeft, args, size } if let Some(n) = args[1].as_const() => {
+                    if n >= 128 { 0 } else { (bits(&args[0]) << n) & mask(*size) }
+                }
+                _ => mask(node.size()),
+            };
+            let Some(parent) = stack.pop() else { return result };
+            masks.insert(std::ptr::from_ref(node), result);
+            node = parent;
         }
     }
 
     /// 只折叠确实能按位求值的节点。超出原生整数宽度的运算保留原始 opcode 和宽度。
     pub fn op(opcode: Opcode, mut args: Vec<Rc<Self>>, size: usize) -> Result<Rc<Self>> {
         use Opcode::*;
+        // 布尔运算先把一般字节归一到 0/1，再应用 x && 1 == x 等化简。
+        if matches!(opcode, BoolNegate | BoolAnd | BoolOr | BoolXor) {
+            for arg in &mut args {
+                if arg.size() != 1 || arg.possible_ones() > 1 {
+                    *arg = Self::op(IntNotEqual, vec![arg.clone(), Self::constant(0, arg.size())], 1)?;
+                }
+            }
+        }
         let x = &args[0];
         let width = x.size();
         let bits = width * 8;
         match opcode {
+            IntNegate | Int2Comp | BoolNegate if let Self::Op { opcode: inner, args, size: inner_size } = x.as_ref()
+                && *inner == opcode && *inner_size == size && args[0].size() == size => return Ok(args[0].clone()),
             Copy | Cast if size == width => return Ok(x.clone()),
             Copy | Cast => return Err("赋值两端宽度不同".into()),
             Piece => return Ok(Self::concat(x.clone(), args[1].clone())),
@@ -243,22 +333,62 @@ impl Expr {
                 args.swap(0, 1);
             }
             let (x, y) = (&args[0], &args[1]);
+            // 仅对同宽整数应用恒等式。所有加减都按原位宽回绕，不引入额外的进位。
+            if width == size && y.size() == size && size <= 16 {
+                for (left, right) in [(x, y), (y, x)] {
+                    let Self::Op { opcode: op, args: inner, .. } = left.as_ref() else { continue };
+                    match (opcode, *op) {
+                        (IntAdd | IntXor | IntOr, IntNegate) if inner[0] == *right => return Ok(Self::constant(mask(size), size)),
+                        (IntAnd, IntNegate) | (IntAdd, Int2Comp) if inner[0] == *right => return Ok(Self::constant(0, size)),
+                        (IntXor, IntXor) if inner[0] == *right => return Ok(inner[1].clone()),
+                        (IntXor, IntXor) if inner[1] == *right => return Ok(inner[0].clone()),
+                        (IntAdd, IntOr | IntXor) => {
+                            // (a|b)+(a&b) 以及 (a^b)+2*(a&b) 均等于 a+b。
+                            let and = if *op == IntOr { right } else {
+                                match right.as_ref() {
+                                    Self::Op { opcode: IntMult, args, .. } if args[1].as_const() == Some(2) => &args[0],
+                                    Self::Op { opcode: IntLeft, args, .. } if args[1].as_const() == Some(1) => &args[0],
+                                    _ => continue,
+                                }
+                            };
+                            if let Self::Op { opcode: IntAnd, args: parts, .. } = and.as_ref()
+                                && (inner == parts || (inner[0] == parts[1] && inner[1] == parts[0])) {
+                                return Self::op(IntAdd, inner.clone(), size);
+                            }
+                        }
+                        (IntOr, IntAnd) | (IntAnd, IntOr) => {
+                            if inner.contains(right) { return Ok(right.clone()); }
+                            // (x & y) | (x & ~y) = x，及其对偶式。
+                            if let Self::Op { opcode: other, args: parts, .. } = right.as_ref() && other == op {
+                                for i in 0..2 {
+                                    if let Self::Op { opcode: IntNegate, args: inv, .. } = inner[i].as_ref()
+                                        && ((inv[0] == parts[0] && inner[1-i] == parts[1]) ||
+                                            (inv[0] == parts[1] && inner[1-i] == parts[0])) {
+                                        return Ok(inner[1-i].clone());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if matches!(opcode, BoolOr | BoolAnd)
                 && (matches!(x.as_ref(), Self::Op { opcode: BoolNegate, args, .. } if args[0] == *y)
                 || matches!(y.as_ref(), Self::Op { opcode: BoolNegate, args, .. } if args[0] == *x)) {
                 return Ok(Self::constant((opcode == BoolOr) as u128, size));
             }
-            if x == y {
-                match opcode {
-                    IntEqual | IntLessEqual | IntSLessEqual => return Ok(Self::constant(1, size)),
-                    IntXor | IntSub | BoolXor | IntNotEqual | IntLess | IntSLess | IntSBorrow => return Ok(Self::constant(0, size)),
-                    IntAnd | IntOr | BoolAnd | BoolOr => return Ok(x.clone()),
-                    _ => {}
-                }
+            // 仅在可以消去相同操作数时才比较整个表达式。
+            match opcode {
+                IntEqual | IntLessEqual | IntSLessEqual if x == y => return Ok(Self::constant(1, size)),
+                IntXor | IntSub | BoolXor | IntNotEqual | IntLess | IntSLess | IntSBorrow if x == y => return Ok(Self::constant(0, size)),
+                IntAnd | IntOr | BoolAnd | BoolOr if x == y => return Ok(x.clone()),
+                _ => {}
             }
             if let Some(k) = y.as_const() {
                 // 单比特值仍使用 P-code 的字节宽度，只有等宽时才能直接返回操作数。
-                if width == 1 && size == 1 && x.as_const().is_none() && x.possible_ones() == 1 {
+                if width == 1 && size == 1 && matches!(opcode, IntEqual | IntNotEqual | IntXor | IntOr | IntLess)
+                    && x.as_const().is_none() && x.possible_ones() == 1 {
                     match (opcode, k) {
                         (IntEqual, 1) | (IntNotEqual, 0) => return Ok(x.clone()),
                         (IntXor, 1) | (IntEqual, 0) | (IntNotEqual, 1) => return Self::op(BoolNegate, vec![x.clone()], 1),
@@ -289,18 +419,14 @@ impl Expr {
                     }
                     IntNotEqual | IntEqual if k == 0 && width <= 16 => {
                         // 与零比较时，只能消去不会移出有效位的左移。
-                        if let Self::Op { opcode: op, args, .. } = x.as_ref() {
-                            if *op == IntZext || (*op == IntLeft && args[1].as_const().is_some_and(|n|
-                                n < bits as u128 && args[0].possible_ones() <= mask(width) >> n)) {
-                                return Self::op(opcode, vec![args[0].clone(), Self::constant(0, args[0].size())], size);
-                            }
+                        if let Self::Op { opcode: op, args, .. } = x.as_ref()
+                            && (*op == IntZext || (*op == IntLeft && args[1].as_const().is_some_and(|n|
+                                n < bits as u128 && args[0].possible_ones() <= mask(width) >> n))) {
+                            return Self::op(opcode, vec![args[0].clone(), Self::constant(0, args[0].size())], size);
                         }
                         if opcode == IntNotEqual && x.size() == size && x.possible_ones() <= 1 { return Ok(x.clone()); }
                     }
                     IntDiv | IntSDiv | IntRem | IntSRem if k == 0 => return Err("除数为零".into()),
-                    IntXor => {
-                        if let Self::Op { opcode: IntXor, args, .. } = x.as_ref() && args[1] == *y { return Ok(args[0].clone()); }
-                    }
                     _ => {}
                 }
             }

@@ -1,5 +1,6 @@
 //! 直接解释完成特殊 Lift 的 raw P-code。路径选择由 explore_cfg 决定。
 mod expr;
+mod structural;
 mod branch;
 mod liveness;
 mod dag;
@@ -105,6 +106,7 @@ impl PcodeSymbolicExecutor {
     }
 
     /// 每次消费一条机器指令。只返回本条显式产生的目标，顺序执行返回 None。
+    /// P-code 执行失败直接 panic；状态是就地更新的，不能捕获异常后继续复用。
     #[allow(non_snake_case)]
     pub fn updateIns(&self, state_map: &mut HashMap<StateKey, Rc<Expr>>, ins: &LiftedInstruction<'_, '_>) -> Result<Option<Rc<Expr>>> {
         use Opcode::*;
@@ -117,16 +119,26 @@ impl PcodeSymbolicExecutor {
                 && let Some(va) = address.as_const().and_then(|a| u64::try_from(a).ok())
                 && let Some(bytes) = self.image.readonly_data_at_va(va, size)? {
                 // 只读映像不与符号栈做别名展开；已明确写入的字节仍优先于文件内容。
-                return Ok(join_bytes(bytes.iter().enumerate().map(|(i, &byte)| {
-                    for (key, value) in state {
-                        let StateKey::Memory { space: s, address: base, size: len } = key else { continue };
-                        if *s == space && let Some(start) = base.as_const()
-                            && let Some(offset) = (va as u128 + i as u128).checked_sub(start)
-                            && offset < *len as u128 {
-                            return Expr::extract(value, offset as usize, 1);
-                        }
+                let mut overrides = Vec::new();
+                for (key, value) in state {
+                    let StateKey::Memory { space: s, address: base, size: len } = key else { continue };
+                    if *s != space { continue; }
+                    let Some(start) = base.as_const() else { continue };
+                    let first = start.max(va as u128);
+                    let end = start.saturating_add(*len as u128).min(va as u128 + size as u128);
+                    if first >= end { continue; }
+                    if overrides.is_empty() { overrides.resize(size, None); }
+                    for at in first..end {
+                        overrides[(at - va as u128) as usize] = Some(Expr::extract(value, (at - start) as usize, 1));
                     }
-                    Expr::constant(byte as u128, 1)
+                }
+                if overrides.is_empty() && size <= 16 {
+                    let mut raw = [0; 16];
+                    raw[..size].copy_from_slice(bytes);
+                    return Ok(Expr::constant(u128::from_le_bytes(raw), size));
+                }
+                return Ok(join_bytes(bytes.iter().enumerate().map(|(i, &byte)| {
+                    overrides.get_mut(i).and_then(Option::take).unwrap_or_else(|| Expr::constant(byte as u128, 1))
                 })));
             }
             Ok(self.read_memory(state, space, address, size))
@@ -136,15 +148,15 @@ impl PcodeSymbolicExecutor {
         let fallthrough = Expr::constant(ins.decoded.next_address() as u128, pc_size);
         let mut target = None;
         // unique 按字节覆盖，生命周期限于这条机器指令，不污染下一条的同名临时量。
-        // 每个字节同时保留写入条件，防止汇合后读到只在一侧定义的值。
-        let mut unique: HashMap<u64, (Rc<Expr>, Rc<Expr>)> = HashMap::new();
+        // 每个字节记录定义条件、原值及字节位置。连续读直接返回原值，局部覆盖时才拆分。
+        let mut unique: HashMap<u64, (Rc<Expr>, Rc<Expr>, usize)> = HashMap::new();
         let mut index = 0;
         let mut active = Expr::constant(1, 1);
         // 向前跳到某个 P-code 索引的条件在该索引处汇合，不复制整份 VM 状态。
-        let mut incoming = vec![None; ops.len() + 1];
+        let mut incoming = Vec::new();
         while index < ops.len() {
             let op = &ops[index];
-            if let Some(condition) = incoming[index].take() {
+            if let Some(condition) = incoming.get_mut(index).and_then(Option::take) {
                 active = Expr::op(BoolOr, vec![active, condition], 1)?;
             }
             if active.as_const() == Some(0) {
@@ -159,13 +171,21 @@ impl PcodeSymbolicExecutor {
                     match space.space().ty {
                         SpaceType::Register => Ok(self.read_register(state_map, spec, v)),
                         SpaceType::Unique => {
-                            let bytes = (0..v.size).map(|i| {
+                            let mut result = None;
+                            let mut start = 0;
+                            while start < v.size {
+                                let i = start;
                                 let offset = v.offset + i as u64;
-                                let (defined, value) = unique.get(&offset).ok_or_else(|| format!("读取未定义的 unique 字节 {offset:#x}"))?;
-                                if !active.implies(defined) { return Err(format!("unique 字节 {offset:#x} 并非在所有可达分支上都已定义")); }
-                                Ok(value.clone())
-                            }).collect::<std::result::Result<Vec<_>, _>>()?;
-                            Ok(join_bytes(bytes.into_iter()))
+                                let (defined, value, from) = unique.get(&offset).ok_or_else(|| format!("读取未定义的 unique 字节 {offset:#x}"))?;
+                                if !active.implies(defined) { return Err(format!("unique 字节 {offset:#x} 并非在所有可达分支上都已定义").into()); }
+                                start += 1;
+                                while start < v.size && unique.get(&(v.offset + start as u64)).is_some_and(|(c, x, j)| {
+                                    Rc::ptr_eq(defined, c) && Rc::ptr_eq(value, x) && *j == from + (start - i)
+                                }) { start += 1; }
+                                let part = Expr::extract(value, *from, start - i);
+                                result = Some(match result { None => part, Some(low) => Expr::concat(part, low) });
+                            }
+                            Ok(result.expect("零宽度 unique"))
                         }
                         SpaceType::Ram | SpaceType::Rom => {
                             let address = Expr::constant(v.offset as u128, space.address_size());
@@ -186,7 +206,7 @@ impl PcodeSymbolicExecutor {
                         }
                         let taken = if op.opcode == CBranch {
                             let condition = input(1)?;
-                            let test = if let Some(c) = condition.as_const() { Expr::constant((c != 0) as u128, 1) } else { condition };
+                            let test = Expr::op(IntNotEqual, vec![condition.clone(), Expr::constant(0, condition.size())], 1)?;
                             let taken = Expr::op(BoolAnd, vec![active.clone(), test.clone()], 1)?;
                             active = Expr::op(BoolAnd, vec![active.clone(), Expr::op(BoolNegate, vec![test], 1)?], 1)?;
                             taken
@@ -204,6 +224,7 @@ impl PcodeSymbolicExecutor {
                                 next = to;
                                 active = taken;
                             } else {
+                                if incoming.is_empty() { incoming.resize(ops.len() + 1, None); }
                                 incoming[to] = Some(match incoming[to].take() {
                                     Some(prev) => Expr::op(BoolOr, vec![prev, taken], 1)?,
                                     None => taken,
@@ -255,13 +276,13 @@ impl PcodeSymbolicExecutor {
                 if matches!(space.space().ty, SpaceType::Unique) {
                     for i in 0..dst.size {
                         let offset = dst.offset + i as u64;
-                        let mut byte = Expr::extract(&value, i, 1);
-                        let mut defined = active.clone();
-                        if active.as_const() != Some(1) && let Some((old_condition, old)) = unique.get(&offset) {
-                            defined = Expr::op(BoolOr, vec![active.clone(), old_condition.clone()], 1)?;
-                            byte = Expr::ite(active.clone(), byte, old.clone());
+                        if active.as_const() != Some(1) && let Some((old_condition, old, pos)) = unique.get(&offset) {
+                            let defined = Expr::op(BoolOr, vec![active.clone(), old_condition.clone()], 1)?;
+                            let byte = Expr::ite(active.clone(), Expr::extract(&value, i, 1), Expr::extract(old, *pos, 1));
+                            unique.insert(offset, (defined, byte, 0));
+                        } else {
+                            unique.insert(offset, (active.clone(), value.clone(), i));
                         }
-                        unique.insert(offset, (defined, byte));
                     }
                     return Ok(());
                 }
@@ -276,7 +297,7 @@ impl PcodeSymbolicExecutor {
                 }
                 Ok(())
             })();
-            result.map_err(|e| format!("{:#x}:{index:x} {:?} 执行失败，{e}", ins.decoded.address(), op.opcode))?;
+            result.unwrap_or_else(|e| panic!("{:#x}:{index:x} {:?} 执行失败，{e}", ins.decoded.address(), op.opcode));
             index = next;
         }
         if let Some(rip) = rip && ops.iter().any(|op| op.opcode == CBranch && !op.inputs[0].is_constant()) {
@@ -285,5 +306,41 @@ impl PcodeSymbolicExecutor {
             self.write_register(state_map, spec, rip, target.clone().unwrap_or(fallthrough));
         }
         Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{disasm::Architecture, pcode::{PcodeLifter, PcodeOp}};
+
+    #[test]
+    fn unique_overwrite_preserves_unmodified_slices_and_conditions() {
+        let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+        let spec = lifter.specification();
+        let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
+        let mut ins = lifter.lift(&[0x90], 0x1000, &spec.new_context()).unwrap().remove(0);
+        let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+        let tmp = Varnode::new(spec.space("unique").unwrap().id, 10, 8);
+        let mid = Varnode::new(tmp.space, 12, 2);
+        ins.pcode.ops = vec![
+            PcodeOp::new(Opcode::Copy, Some(tmp), vec![reg("RAX")]),
+            PcodeOp::new(Opcode::CBranch, None, vec![Varnode::constant(2, 8), reg("ZF")]),
+            PcodeOp::new(Opcode::Copy, Some(mid), vec![Varnode::constant(0xbbaa, 2)]),
+            PcodeOp::new(Opcode::Copy, Some(reg("RBX")), vec![tmp]),
+        ];
+        let mut state = HashMap::new();
+        let rax = exec.read_register(&state, spec, reg("RAX"));
+        let flag = exec.read_register(&state, spec, reg("ZF"));
+        exec.updateIns(&mut state, &ins).unwrap();
+        let result = exec.read_register(&state, spec, reg("RBX"));
+        for i in 0..8 {
+            let old = Expr::extract(&rax, i, 1);
+            let expected = match i {
+                2 | 3 => Expr::ite(flag.clone(), old, Expr::constant(if i == 2 { 0xaa } else { 0xbb }, 1)),
+                _ => old,
+            };
+            assert_eq!(Expr::extract(&result, i, 1), expected);
+        }
     }
 }

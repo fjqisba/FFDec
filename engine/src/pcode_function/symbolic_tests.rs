@@ -2,6 +2,61 @@ use super::*;
 use crate::{Expr, StateKey, disasm::{self, Architecture}, pcode::PcodeOp};
 
 #[test]
+fn unresolved_transfer_never_executes_fallthrough() {
+    let cs = Rc::new(disasm::new(Architecture::X64).unwrap());
+    let lifter = Rc::new(PcodeLifter::new(Architecture::X64).unwrap());
+    let spec = lifter.specification();
+    let vip = spec.register_varnode(spec.register("R10").unwrap().id).unwrap();
+    let pe = Pe::new(std::env::current_exe().unwrap()).unwrap();
+    let text = pe.sections().unwrap().into_iter().find(|s| s.name() == ".text").unwrap();
+    let pc = pe.header().unwrap().image_base + text.virtual_address as u64 + text.raw_size as u64 - 3;
+    let mut f = PcodeFunction::new(pc, Rc::new(pe), cs, lifter);
+    for code in [[0xff, 0xe0, 0x90], [0xff, 0xd0, 0x90], [0xff, 0x20, 0x90], [0x50, 0xc3, 0x90]] {
+        // jmp rax、call rax、jmp [rax]、push rax; ret。最后的 NOP 都不应被执行。
+        Rc::get_mut(&mut f.image).unwrap().patch(text.raw_offset + text.raw_size - 3, &code).unwrap();
+        for handler in [false,true] {
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if handler {
+                    let mut vm = VM_CONTEXT { vip_reg: Some(vip), vm_phase: VM_PHASE::VM_HANDLER, ..Default::default() };
+                    vm.state_map.insert(StateKey::Register(vip), Expr::constant(pc as u128, 8));
+                    f.handler_cfg.insert((pc, pc), VM_Handler::default());
+                    f.explore_handler(pc, vm, &mut VecDeque::new());
+                } else {
+                    f.explore_cfg();
+                }
+            })).unwrap_err();
+            let message = failed.downcast::<String>().unwrap();
+            assert!(message.contains("无法确定唯一后继"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn nonzero_conditions_and_shared_expression_output() {
+    let lifter = PcodeLifter::new(Architecture::X64).unwrap();
+    let spec = lifter.specification();
+    let image = Pe::new(std::env::current_exe().unwrap()).unwrap();
+    let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
+    let base = image.header().unwrap().image_base;
+    let x = Rc::new(Expr::Input(reg("AL")));
+    let a = Expr::constant((base+100) as u128, 8);
+    let b = Expr::constant((base+200) as u128, 8);
+    for mask in [1,2,0x80,0xff] {
+        let test = Expr::op(Opcode::IntAnd, vec![x.clone(),Expr::constant(mask,1)], 1).unwrap();
+        let target = Expr::ite(test.clone(), a.clone(), b.clone());
+        let solve = |path| target.branch_targets(path, &image, reg("RSP"), spec.default_space());
+        assert_eq!(solve(None).len(), 2);
+        assert_eq!(solve(Some(&test)).iter().map(|e| e.0).collect::<Vec<_>>(), [base+100]);
+    }
+    let mut dag = x;
+    for _ in 0..80 { dag = Expr::op(Opcode::IntAdd, vec![dag.clone(), dag], 1).unwrap(); }
+    let text = dag.format(spec);
+    assert_eq!(text.matches(" + ").count(), 80);
+    assert!(text.len() < 3000);
+    assert_eq!(dag.summary(spec), "IntAdd [depth=80]");
+}
+
+#[test]
 fn handler_cfg_keeps_merge_and_loop_edges_without_requeuing() {
     let cs = Rc::new(disasm::new(Architecture::X64).unwrap());
     let lifter = Rc::new(PcodeLifter::new(Architecture::X64).unwrap());
@@ -220,7 +275,6 @@ fn special_xchg_removes_locks_and_preserves_exchange() {
         } else {
             assert_eq!(exec.read_register(&vm.state_map, spec, reg("RAX")).as_const(), Some(0x56));
         }
-        println!("{}：交换结果正确", ins[0]);
     }
 }
 
@@ -255,7 +309,6 @@ fn jcc_updates_rip_from_current_flags() {
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
     let exec = PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
     for cc in 0..16 {
-        // JNO 对应 0F 81 43 FC FE FF，完整编码跳往用户给出的 0x1400c750c。
         let bytes = [0x0f, 0x80 + cc, 0x43, 0xfc, 0xfe, 0xff];
         let instruction = cs.disasm_count(&bytes, pc, 1).unwrap();
         let X86OperandType::Imm(dest) = cs.insn_detail(&instruction[0]).unwrap().arch_detail().x86().unwrap().operands().next().unwrap().op_type else { unreachable!() };
@@ -300,7 +353,6 @@ fn special_pushfq_keeps_only_branch_flags() {
     let normal = f.lift_instruction(&decoded[0], false).remove(0).pcode;
     let special = f.lift_instruction(&decoded[0], true);
     let ops = &special[0].pcode.ops;
-    println!("PUSHFQ 标准 {} 条，特殊 {} 条", normal.ops.len(), ops.len());
     assert!(ops.len() < normal.ops.len());
     for name in ["NT", "DF", "IF", "TF", "AF", "ID", "VIP", "VIF", "AC"] {
         assert!(normal.ops.iter().any(|op| op.inputs.contains(&reg(name))));
@@ -333,7 +385,6 @@ fn special_pushfq_keeps_only_branch_flags() {
         assert_eq!(value.format(spec), format!("{name}_init"));
         assert!(!vm.state_map.contains_key(&StateKey::Register(reg(name))));
     }
-    println!("{}", exec.format_state(&vm.state_map, spec));
 }
 
 #[test]
@@ -422,7 +473,6 @@ fn execute_lifted_x64() {
         if bytes == [0xff, 0xd4] {
             let text = exec.format_state(&vm.state_map, spec);
             assert_eq!(text, "MEM64[e0] = 0x1400018d2\nRIP = RSP_init\nRSP = e0\n\n表达式定义（eN 引用下列节点，运算名后的数字为位宽）：\ne0 = IntAdd64(RSP_init, 0xfffffffffffffff8)");
-            println!("call rsp\n{text}");
         }
         assert_eq!(step(&mut vm, &[0xc3], false), Some(ret)); // ret
         assert_eq!(read(&vm, "RSP"), rsp);
@@ -443,17 +493,23 @@ fn execute_lifted_x64() {
     ins.pcode.ops = vec![PcodeOp::new(Opcode::Copy, Some(tmp), vec![reg("RAX")])];
     exec.updateIns(&mut vm.state_map, &ins).unwrap();
     ins.pcode.ops = vec![PcodeOp::new(Opcode::Copy, Some(reg("RAX")), vec![tmp])];
-    let err = exec.updateIns(&mut vm.state_map, &ins).unwrap_err().to_string();
+    let failure = |ins: &LiftedInstruction<'_, '_>| {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            exec.updateIns(&mut HashMap::new(), ins).unwrap();
+        })).unwrap_err();
+        *panic.downcast::<String>().unwrap()
+    };
+    let err = failure(&ins);
     assert!(err.contains("0x1400018d0:0") && err.contains("unique"), "{err}");
     ins.pcode.ops = vec![
         PcodeOp::new(Opcode::CBranch, None, vec![Varnode::constant(2, 8), reg("ZF")]),
         PcodeOp::new(Opcode::Copy, Some(tmp), vec![reg("RAX")]),
         PcodeOp::new(Opcode::Copy, Some(reg("RBX")), vec![tmp]),
     ];
-    let err = exec.updateIns(&mut vm.state_map, &ins).unwrap_err().to_string();
+    let err = failure(&ins);
     assert!(err.contains("0x1400018d0:2") && err.contains("unique"), "{err}");
     ins.pcode.ops = vec![PcodeOp::new(Opcode::CallOther, None, vec![Varnode::constant(0, 4)])];
-    let err = exec.updateIns(&mut vm.state_map, &ins).unwrap_err().to_string();
+    let err = failure(&ins);
     assert!(err.contains("0x1400018d0:0") && err.contains(spec.pcode_ops().next().unwrap()), "{err}");
 }
 

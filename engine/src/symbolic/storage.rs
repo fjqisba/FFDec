@@ -8,10 +8,6 @@ pub(super) fn join_bytes(bytes: impl Iterator<Item = Rc<Expr>>) -> Rc<Expr> {
     bytes.reduce(|low, high| Expr::concat(high, low)).expect("零宽度读写")
 }
 
-fn register_root(spec: &CompiledSpec, node: Varnode) -> Varnode {
-    spec.enclosing_register(node).map(|slice| spec.register_varnode(slice.register).unwrap()).unwrap_or(node)
-}
-
 /// 按当前 SLEIGH 规范识别单比特标志，不能仅凭存储宽度判断，IOPL 和普通字节寄存器除外。
 fn is_flag(spec: &CompiledSpec, node: Varnode) -> bool {
     node.size == 1 && spec.register_at(node).is_some_and(|id| {
@@ -24,11 +20,12 @@ fn is_flag(spec: &CompiledSpec, node: Varnode) -> bool {
 
 impl PcodeSymbolicExecutor {
     pub fn read_register(&self, state: &HashMap<StateKey, Rc<Expr>>, spec: &CompiledSpec, node: Varnode) -> Rc<Expr> {
-        let root = register_root(spec, node);
-        if root == node && spec.enclosing_register(node).is_none() && node.size > 1 {
+        let slice = spec.enclosing_register(node);
+        if slice.is_none() && node.size > 1 {
             // 横跨多个根寄存器时仍按各字节所在的根读取。
             return join_bytes((0..node.size).map(|i| self.read_register(state, spec, Varnode::new(node.space, node.offset + i as u64, 1))));
         }
+        let root = slice.map(|s| spec.register_varnode(s.register).unwrap()).unwrap_or(node);
         let value = state.get(&StateKey::Register(root)).cloned().unwrap_or_else(|| {
             Rc::new(if is_flag(spec, root) { Expr::FlagInput(root) } else { Expr::Input(root) })
         });
@@ -37,13 +34,14 @@ impl PcodeSymbolicExecutor {
 
     pub fn write_register(&self, state: &mut HashMap<StateKey, Rc<Expr>>, spec: &CompiledSpec, node: Varnode, mut value: Rc<Expr>) {
         assert_eq!(node.size, value.size());
-        let root = register_root(spec, node);
-        if root == node && spec.enclosing_register(node).is_none() && node.size > 1 {
+        let slice = spec.enclosing_register(node);
+        if slice.is_none() && node.size > 1 {
             for i in 0..node.size {
                 self.write_register(state, spec, Varnode::new(node.space, node.offset + i as u64, 1), Expr::extract(&value, i, 1));
             }
             return;
         }
+        let root = slice.map(|s| spec.register_varnode(s.register).unwrap()).unwrap_or(node);
         let key = StateKey::Register(root);
         if root != node {
             // 只替换本次写入的字节。EAX 写入后的清高位由 SLEIGH 的 ZEXT 完成。
@@ -65,18 +63,37 @@ impl PcodeSymbolicExecutor {
     pub fn read_memory(&self, state: &HashMap<StateKey, Rc<Expr>>, space: SpaceId, address: Rc<Expr>, size: usize) -> Rc<Expr> {
         let key = StateKey::Memory { space, address: address.clone(), size };
         if let Some(value) = state.get(&key) { return value.clone(); }
-        let initial = Rc::new(Expr::Memory { space, address: address.clone(), size });
-        join_bytes((0..size).map(|i| {
-            let at = address.add_offset(i as u128);
-            let mut byte = Expr::extract(&initial, i, 1);
-            for (key, value) in state {
-                let StateKey::Memory { space: s, address: base, size: len } = key else { continue };
-                if *s != space { continue; }
-                if let Some(offset) = distance(&at, base) {
-                    if offset < *len as u128 { return Expr::extract(value, offset as usize, 1); }
-                } else if !disjoint(&at, 1, base, *len) {
-                    byte = select_alias(&at, base, value, byte);
+        // 整个读区间只扫描一次。确定命中的字节已在写入时处理过别名，优先于可能命中。
+        let mut known = Vec::new();
+        let mut aliases = Vec::new();
+        let mask = u128::MAX >> (128 - address.size() * 8);
+        for (key, value) in state {
+            let StateKey::Memory { space: s, address: base, size: len } = key else { continue };
+            if *s != space { continue; }
+            if let Some(delta) = distance(&address, base) {
+                let reverse = delta.wrapping_neg() & mask;
+                if delta >= *len as u128 && reverse >= size as u128 { continue; }
+                if delta < *len as u128 && size <= *len - delta as usize {
+                    return Expr::extract(value, delta as usize, size);
                 }
+                if known.is_empty() { known.resize(size, None); }
+                for (i, slot) in known.iter_mut().enumerate() {
+                    let offset = delta.wrapping_add(i as u128) & mask;
+                    if offset < *len as u128 { *slot = Some(Expr::extract(value, offset as usize, 1)); }
+                }
+            } else if !disjoint(&address, size, base, *len) {
+                aliases.push((base, value));
+            }
+        }
+        if known.is_empty() && aliases.is_empty() {
+            return Rc::new(Expr::Memory { space, address, size });
+        }
+        join_bytes((0..size).map(|i| {
+            if let Some(Some(byte)) = known.get(i) { return byte.clone(); }
+            let at = address.add_offset(i as u128);
+            let mut byte = Rc::new(Expr::Memory { space, address: at.clone(), size: 1 });
+            for &(base, value) in &aliases {
+                byte = select_alias(&at, base, value, byte);
             }
             byte
         }))
@@ -85,12 +102,13 @@ impl PcodeSymbolicExecutor {
     /// 每个键保存该范围的当前值。已知覆盖时分割旧区间，可能别名时更新旧值的条件表达式。
     pub fn write_memory(&self, state: &mut HashMap<StateKey, Rc<Expr>>, space: SpaceId, address: Rc<Expr>, value: Rc<Expr>) {
         let size = value.size();
+        let mask = u128::MAX >> (128 - address.size() * 8);
         let mut pieces = Vec::new();
         state.retain(|key, old| {
             let StateKey::Memory { space: s, address: base, size: len } = key else { return true };
             if *s != space { return true; }
             if let Some(delta) = distance(&address, base) {
-                let reverse = distance(base, &address).unwrap();
+                let reverse = delta.wrapping_neg() & mask;
                 if delta >= *len as u128 && reverse >= size as u128 { return true; }
                 let start = if delta < *len as u128 { delta as usize } else { 0 };
                 let end = if reverse < size as u128 { size - reverse as usize } else { start + size };
@@ -153,6 +171,27 @@ pub(crate) fn aligned_address(address: &Rc<Expr>) -> (Option<&Rc<Expr>>, u128, u
 /// 只有证明两个半开区间完全不交才返回 true。差值按目标地址宽度回绕。
 pub(super) fn disjoint(a: &Rc<Expr>, len_a: usize, b: &Rc<Expr>, len_b: usize) -> bool {
     let mask = u128::MAX >> (128 - a.size() * 8);
+    // (index & mask) + base / zext(index) + base 有确定的无符号上界。
+    // 以各自基址为起点比较环形区间，不能将跨零点的范围当成普通线性区间。
+    let range = |addr: &Rc<Expr>| {
+        let (base, offset) = addr.base_offset();
+        let max = match base.map(Rc::as_ref) {
+            None => 0,
+            Some(Expr::Op { opcode: Opcode::IntAnd, args, .. }) => args[1].as_const()?,
+            Some(Expr::Op { opcode: Opcode::IntZext, args, .. }) if args[0].size() < 16 => (1u128 << (8 * args[0].size())) - 1,
+            Some(Expr::Op { opcode: Opcode::IntRight, args, .. }) => {
+                let shift = args[1].as_const()?;
+                if shift >= 128 { 0 } else { mask >> shift }
+            }
+            _ => return None,
+        };
+        Some((offset, max))
+    };
+    if let (Some((x, max_a)), Some((y, max_b))) = (range(a), range(b))
+        && (x.wrapping_sub(y) & mask) > max_b.saturating_add(len_b as u128 - 1)
+        && (y.wrapping_sub(x) & mask) > max_a.saturating_add(len_a as u128 - 1) {
+        return true;
+    }
     let (root_a, inner_a, align_a, outer_a) = aligned_address(a);
     let (root_b, inner_b, align_b, outer_b) = aligned_address(b);
     let (na, nb) = (len_a as u128, len_b as u128);
@@ -182,6 +221,46 @@ fn select_alias(at: &Rc<Expr>, base: &Rc<Expr>, value: &Rc<Expr>, mut byte: Rc<E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_address_range_excludes_only_proven_disjoint_bytes() {
+        let x = Rc::new(Expr::Input(Varnode::new(SpaceId::from(2usize), 0, 1)));
+        let index = Expr::op(Opcode::IntAnd, vec![x, Expr::constant(15, 1)], 1).unwrap();
+        let address = index.add_offset(0xf8);
+        // 起点可为 f8..ff 或 00..07，读 4 字节时最远到 0a。
+        for start in 0..=255u8 {
+            let other = Expr::constant(start as u128, 1);
+            let possible = (0..=15u8).any(|i| (0..4).any(|j| {
+                let byte = 0xf8u8.wrapping_add(i).wrapping_add(j);
+                byte.wrapping_sub(start) < 2
+            }));
+            assert_eq!(disjoint(&address, 4, &other, 2), !possible);
+            assert_eq!(disjoint(&other, 2, &address, 4), !possible);
+        }
+    }
+
+    #[test]
+    fn overlapping_ranges_wrap_and_match_concrete_bytes() {
+        let exec = PcodeSymbolicExecutor { image: Rc::new(crate::pe::Pe::new(std::env::current_exe().unwrap()).unwrap()) };
+        let space = SpaceId::from(1usize);
+        let mut state = HashMap::new();
+        let mut bytes = [0u8; 256];
+        // 独立字节数组作对照，验证跨越地址零点的分割、覆盖和非对齐读取。
+        for i in 0..32 {
+            let value = (i as u64 + 1) * 0x0102030405060708;
+            bytes[i*8..i*8+8].copy_from_slice(&value.to_le_bytes());
+            exec.write_memory(&mut state, space, Expr::constant((i*8) as u128, 1), Expr::constant(value as u128, 8));
+        }
+        for (start, size) in [(254, 6), (1, 2), (248, 12), (252, 5)] {
+            let value = 0x0123456789abcdef76543210u128;
+            exec.write_memory(&mut state, space, Expr::constant(start as u128, 1), Expr::constant(value, size));
+            for (i, b) in value.to_le_bytes()[..size].iter().enumerate() { bytes[(start+i)%256] = *b; }
+            for i in 240..264 {
+                let expected = u64::from_le_bytes(std::array::from_fn(|j| bytes[(i+j)%256]));
+                assert_eq!(exec.read_memory(&state, space, Expr::constant(i as u128, 1), 8).as_const(), Some(expected as u128));
+            }
+        }
+    }
 
     #[test]
     fn aligned_ranges_match_all_stack_residues() {

@@ -230,7 +230,6 @@ define token instr(8) opcode=(0,7);
         ] };
         let text = lifter.format_pcode(0x004a11fb, &pcode);
         assert_eq!(text, "0x004a11fb:0: u0x10002f95 = EBP + #0xfffffffc\n0x004a11fb:1: u0x100000d4 = (cast) u0x10002f95\n0x004a11fb:2: u0x1000015a = *(ram,u0x100000d4)\n0x004a11fb:3: *(ram,u0x100000d4) = u0x1000015a");
-        println!("{text}");
     }
 
     #[test]
