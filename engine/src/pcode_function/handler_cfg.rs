@@ -2,13 +2,18 @@ use super::PcodeFunction;
 use std::{collections::{HashMap, HashSet}, fmt::Write, fs, path::{Path, PathBuf}};
 
 impl PcodeFunction {
-    /// 一个 DOT 节点对应一个基本块，块内沿唯一后继排列，每个 VM_Handler 占一行。
+    /// 除展示用的 VM_ENTRY 外，每个节点对应一个基本块，每个 VM_Handler 占一行。
     pub fn handler_cfg_dot(&self) -> String {
         let mut dot = String::from("digraph VM_Handler_CFG {\n");
         dot.push_str(r##"  graph [bgcolor="#f7f9fc", pad=0.25, nodesep=0.28, ranksep=0.28, splines=polyline, ordering=out];
   node [shape=box, style="rounded,filled", fontname="Courier New", fontsize=12, height=0.36, margin="0.14,0.06", color="#94a6bc", fillcolor="white", fontcolor="#152d45"];
   edge [color="#657e96", arrowsize=0.65, penwidth=1.2];
 "##);
+        // 初始化阶段不属于 Handler 图。仅在导出时补上原函数入口，不能用入度推断入口。
+        if self.handler_cfg.values().any(|h| h.is_entry) {
+            writeln!(dot, r##"  VM_ENTRY [label="VM_ENTRY\nVA: 0x{:X}", fillcolor="#065f46", color="#064e3b", fontcolor="white", penwidth=2];"##, self.entry_address).unwrap();
+            dot.push_str("  { rank=source; VM_ENTRY; }\n");
+        }
         // 只有无条件的单后继边且目标只有一个前驱时，才能将它们并入同一块。
         let mut incoming = HashMap::new();
         let mut leaders = HashSet::new();
@@ -54,6 +59,7 @@ impl PcodeFunction {
                 current = *next;
             };
             let style = if self.handler_cfg[&start].is_entry {
+                writeln!(edges, r##"  VM_ENTRY -> v{vip:X}_r{rip:X} [color="#047857", penwidth=2];"##).unwrap();
                 r##", color="#047857", fillcolor="#d1fae5", penwidth=2"##
             } else if tail.is_exit {
                 r##", color="#be4057", fillcolor="#ffe4e6", penwidth=2"##

@@ -99,15 +99,20 @@ fn handler_cfg_keeps_merge_and_loop_edges_without_requeuing() {
     function.handler_cfg.insert(e, VM_Handler { semantic: HandlerSemantic::PushImm { value: 42, size: 4 }, successors: vec![f], ..VM_Handler::default() });
     function.handler_cfg.insert(f, VM_Handler { semantic: HandlerSemantic::Add(4), successors: vec![d], ..VM_Handler::default() });
     let dot = function.handler_cfg_dot();
-    assert_eq!(dot.matches("[label=").count(), 4);
-    assert_eq!(dot.matches(" -> ").count(), 6);
+    // 即使有回边指向首块，展示入口仍只连到 is_entry，且不写入真实 CFG。
+    assert!(dot.contains(r#"VM_ENTRY [label="VM_ENTRY\nVA: 0x1000""#));
+    assert_eq!(dot.matches("VM_ENTRY -> ").count(), 1);
+    assert!(dot.contains("VM_ENTRY -> v1_rA "));
+    assert_eq!(function.handler_cfg.len(), 6);
+    assert_eq!(dot.matches(" -> ").count(), 7);
     assert!(dot.contains(r#"v2_rA [label="0x2 : 0xA  UNKNOWN\l0x9 : 0xA  PUSH_IMM.32 0x2A\l0x4 : 0xA  ADD.32\l""#));
     for edge in ["v2_rA -> v3_rC", "v1_rB -> v3_rC", "v3_rC -> v1_rA", "v3_rC -> v3_rC"] {
         assert!(dot.contains(edge), "丢失 CFG 边：{edge}");
     }
     let svg = graphviz_pure::render_dot(&dot, "dot", "svg").unwrap().into_output();
-    assert_eq!(svg.matches("class=\"node\"").count(), 4);
-    assert_eq!(svg.matches("class=\"edge\"").count(), 6);
+    assert_eq!(svg.matches("class=\"node\"").count(), 5);
+    assert_eq!(svg.matches("class=\"edge\"").count(), 7);
+    assert!(svg.contains("VA: 0x1000"));
 }
 
 #[test]
