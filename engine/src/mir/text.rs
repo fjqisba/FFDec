@@ -1,0 +1,27 @@
+use super::*;
+use std::fmt::Write;
+impl MirFunction {
+    pub fn text(&self) -> String {
+        let mut out = format!("fn {} -> b{} ; integer-return contract, no external effects imported\n", self.name, self.return_bits);
+        for p in &self.parameters {
+            writeln!(out, "  %{}: {:?} = input {}", p.value.0, self.values[p.value.0].ty, p.name).unwrap();
+        }
+        for (i, v) in self.values.iter().enumerate() {
+            if let ValueDef::Constant(c) = &v.def {
+                writeln!(out, "  %{i}: b{} = {}", c.width, c.hex()).unwrap();
+            }
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            writeln!(out, "bb{i}: ; {} source handlers", b.origins.len()).unwrap();
+            for id in b.phis.iter().chain(&b.body) {
+                let inst = self.insts[id.0].as_ref().unwrap();
+                writeln!(out, "  %{}: {:?} = {:?}", inst.results[0].0, self.values[inst.results[0].0].ty, inst.kind).unwrap();
+            }
+            writeln!(out, "  {:?}", b.terminator.as_ref().unwrap()).unwrap();
+        }
+        for (i, e) in self.edges.iter().enumerate() {
+            writeln!(out, "edge e{i}: bb{} -> bb{}", e.from.0, e.to.0).unwrap();
+        }
+        out
+    }
+}

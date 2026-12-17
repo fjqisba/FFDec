@@ -70,6 +70,7 @@ impl Pe {
     /// entry 使用调用方最终确定的 VA，保留 ARM 入口最低位的 Thumb 标记。
     pub fn architecture(&self, entry: u64) -> io::Result<Architecture> {
         match self.header()?.machine {
+            0x14c => Ok(Architecture::X86),
             0x8664 => Ok(Architecture::X64),
             0xaa64 => Ok(Architecture::Arm64),
             0x1c4 => Ok(Architecture::Thumb),
@@ -397,33 +398,5 @@ impl Pe {
         let checksum = (sum as u32).checked_add(length(bytes.len())?).ok_or_else(|| invalid("校验和溢出"))?;
         put32(&mut bytes, o + 64, checksum);
         std::fs::write(path, bytes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn readonly_data_excludes_loader_writes() {
-        let mut image = Pe::new(std::env::current_exe().unwrap()).unwrap();
-        let base = image.header().unwrap().image_base;
-        let text = image.sections().unwrap().into_iter().find(|s| s.name() == ".text").unwrap();
-        let rva = text.virtual_address;
-        let reloc = image.directory(5).unwrap().unwrap();
-        let iat = image.directory(12).unwrap().unwrap();
-        // 构造一个 DIR64 重定位和一个 IAT 槽，验证跨界读取也不能折叠。
-        put32(&mut image.bytes, reloc, rva + 0x100);
-        put32(&mut image.bytes, reloc + 4, 12);
-        let block = text.raw_offset as usize + 0x100;
-        put32(&mut image.bytes, block, rva);
-        put32(&mut image.bytes, block + 4, 12);
-        put16(&mut image.bytes, block + 8, 0xa010);
-        put16(&mut image.bytes, block + 10, 0);
-        put32(&mut image.bytes, iat, rva + 0x20);
-        put32(&mut image.bytes, iat + 4, 8);
-        for (offset, size, known) in [(0, 4, true), (15, 2, false), (23, 2, false), (24, 8, true), (31, 2, false), (39, 1, false), (40, 4, true)] {
-            assert_eq!(image.readonly_data_at_va(base + rva as u64 + offset, size).unwrap().is_some(), known);
-        }
     }
 }

@@ -14,33 +14,18 @@ impl PcodeFunction {
             writeln!(dot, r##"  VM_ENTRY [label="VM_ENTRY\nVA: 0x{:X}", fillcolor="#065f46", color="#064e3b", fontcolor="white", penwidth=2];"##, self.entry_address).unwrap();
             dot.push_str("  { rank=source; VM_ENTRY; }\n");
         }
-        // 只有无条件的单后继边且目标只有一个前驱时，才能将它们并入同一块。
-        let mut incoming = HashMap::new();
-        let mut leaders = HashSet::new();
-        for (&key, h) in &self.handler_cfg {
-            if h.is_entry { leaders.insert(key); }
-            for &next in &h.successors {
-                let count = incoming.entry(next).or_insert(0);
-                *count += 1;
-                if *count > 1 || h.successors.len() != 1 || h.successor_conditions.contains_key(&next) || h.countdown.is_some() || h.is_exit {
-                    leaders.insert(next);
-                }
-            }
-        }
-        // 先从块首走，最后处理没有天然入口的独立环。地址只用于稳定输出，不决定执行顺序。
-        let mut keys: Vec<_> = self.handler_cfg.keys().copied().collect();
-        leaders.extend(keys.iter().copied().filter(|k| !incoming.contains_key(k)));
-        keys.sort_unstable_by_key(|k| (!leaders.contains(k), *k));
-        let mut visited = HashSet::new();
         let mut edges = String::new();
-        for start @ (vip, rip) in keys {
-            if !visited.insert(start) { continue; }
+        for block in self.handler_blocks() {
+            let start @ (vip, rip) = block[0];
+            let tail = &self.handler_cfg[block.last().unwrap()];
+            let count = block.len();
             let mut label = String::new();
-            let mut count = 0;
-            let mut current = start;
-            let tail = loop {
+            for current in block {
                 let h = &self.handler_cfg[&current];
                 write!(label, "0x{:X} : 0x{:X}  {}", current.0, current.1, h.semantic).unwrap();
+                if matches!(h.semantic, super::HandlerSemantic::PushVsp | super::HandlerSemantic::PopVsp) {
+                    write!(label, ".{}", self.lifter.vm_registers().0.size * 8).unwrap();
+                }
                 if let Some((offset, _)) = h.countdown {
                     write!(label, "  ; JCC (frame+0x{offset:X}) - 1").unwrap();
                 } else if h.semantic == super::HandlerSemantic::PopVip {
@@ -53,11 +38,7 @@ impl PcodeFunction {
                     }
                 }
                 label.push_str("\\l");
-                count += 1;
-                let [next] = h.successors.as_slice() else { break h };
-                if leaders.contains(next) || !visited.insert(*next) { break h; }
-                current = *next;
-            };
+            }
             let style = if self.handler_cfg[&start].is_entry {
                 writeln!(edges, r##"  VM_ENTRY -> v{vip:X}_r{rip:X} [color="#047857", penwidth=2];"##).unwrap();
                 r##", color="#047857", fillcolor="#d1fae5", penwidth=2"##
@@ -81,6 +62,37 @@ impl PcodeFunction {
         dot.push_str(&edges);
         dot.push_str("}\n");
         dot
+    }
+
+    /// DOT 和 Lift 共用块边界。先从块首走，最后处理没有天然入口的独立环。
+    pub(super) fn handler_blocks(&self) -> Vec<Vec<(u64, u64)>> {
+        let mut incoming = HashMap::new();
+        let mut leaders = HashSet::new();
+        for (&key, h) in &self.handler_cfg {
+            if h.is_entry { leaders.insert(key); }
+            for &next in &h.successors {
+                let count = incoming.entry(next).or_insert(0);
+                *count += 1;
+                if *count > 1 || h.successors.len() != 1 || h.successor_conditions.contains_key(&next) || h.countdown.is_some() || h.is_exit {
+                    leaders.insert(next);
+                }
+            }
+        }
+        let mut keys: Vec<_> = self.handler_cfg.keys().copied().collect();
+        leaders.extend(keys.iter().copied().filter(|k| !incoming.contains_key(k)));
+        keys.sort_unstable_by_key(|k| (!leaders.contains(k), *k));
+        let mut visited = HashSet::new();
+        let mut blocks = Vec::new();
+        for start in keys {
+            if !visited.insert(start) { continue; }
+            let mut block = vec![start];
+            while let [next] = self.handler_cfg[block.last().unwrap()].successors.as_slice() {
+                if leaders.contains(next) || !visited.insert(*next) { break; }
+                block.push(*next);
+            }
+            blocks.push(block);
+        }
+        blocks
     }
 
     /// 按同一个文件名前缀输出 DOT 源文件与 SVG，使用 Rust 的 dot 布局引擎。

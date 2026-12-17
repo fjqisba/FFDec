@@ -5,7 +5,7 @@
 基线提交为 `791ccd6`。Windows x64，VMProtect Ultimate 3.12.0 build 2889。
 对四轮循环的 `mixer` 执行 FFDec。每轮按输入低两位执行四选一的累加、异或、右移或乘法，再右移输入两位并递减计数。原生循环尾为 `sub rdx, 1` 和 `jne`。
 
-本机实验文件位于 `temp_data/vmp312_complex/` 和 `temp_data/mixer_flow/`，不随仓库提交。
+本机实验文件曾位于 `temp_data/vmp312_complex/` 和 `temp_data/mixer_flow/`，已在 2026-12-16 按用户要求清理。以下保留历史故障机制与验收记录，不代表当前存在可运行测试；后续重建规范见 [测试架构方案](../testing_strategy.md)。
 以下地址只用于这份样本的回归核对。
 
 修复前 CFG 有 1,715 个节点、1,718 条边、0 个出口。队列正常耗尽，8 组回放都缺少最后 6,201 条机器指令。
@@ -45,7 +45,7 @@ DOT/SVG 标注 zero / nonzero，避免把本轮判断写成函数入口约束。
 
 ## 验收及边界
 
-- [回归测试](../../engine/src/pcode_function/symbolic_tests.rs) 中的
+- 已删除的历史回归测试 `engine/src/pcode_function/symbolic_tests.rs` 中的
   `pop_vip_recovers_countdown_without_requeuing_the_loop` 使用另外的地址、槽布局和计数 7，
   检查已入队节点不会重复入队、归零时栈值正确、计数不匹配或与目标无关时不补边。
 - 原受保护样本 SHA-256：`fb323f0a167177cdd1187496328bbce102aa85712c807e67728cd9d98f88cd4a`。

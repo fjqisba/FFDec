@@ -314,6 +314,12 @@ impl Expr {
         let width = x.size();
         let bits = width * 8;
         match opcode {
+            // POP_VSP 会将原栈指针写成 ~(~base + k)。同宽回绕下等价于 base - k。
+            IntNegate if width == size && size <= 16
+                && let Self::Op { opcode: IntAdd, args, .. } = x.as_ref()
+                && let Some(k) = args[1].as_const()
+                && let Self::Op { opcode: IntNegate, args: inner, size: n } = args[0].as_ref()
+                && *n == size && inner[0].size() == size => return Ok(inner[0].add_offset(k.wrapping_neg())),
             IntNegate | Int2Comp | BoolNegate if let Self::Op { opcode: inner, args, size: inner_size } = x.as_ref()
                 && *inner == opcode && *inner_size == size && args[0].size() == size => return Ok(args[0].clone()),
             Copy | Cast if size == width => return Ok(x.clone()),

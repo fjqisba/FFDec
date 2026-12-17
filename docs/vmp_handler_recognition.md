@@ -305,4 +305,4 @@ x >=u 7  → (0x1402611CB, 0x1400993DB)
 | 一条机器指令如何更新状态 | [symbolic.rs](../engine/src/symbolic.rs) 的 `updateIns` 和 [storage.rs](../engine/src/symbolic/storage.rs) 的 `distance`、`aligned_address` |
 | 语义分类 | [semantic.rs](../engine/src/pcode_function/semantic.rs) 的 `memory_effect`、`load_source`、`reads_stream`、`binary`、`recognize` |
 | 条件分派 | [branch.rs](../engine/src/symbolic/branch.rs) 的 `branch_targets`、`table`、`split`、`predicate` |
-| 基本块展示与反例测试 | [handler_cfg.rs](../engine/src/pcode_function/handler_cfg.rs) 和 [symbolic_tests.rs](../engine/src/pcode_function/symbolic_tests.rs) |
+| 基本块展示与回归规划 | [handler_cfg.rs](../engine/src/pcode_function/handler_cfg.rs)；原 symbolic_tests.rs 已按要求删除，后续见 [测试架构方案](testing_strategy.md) |

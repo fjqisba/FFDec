@@ -16,12 +16,14 @@ pub struct LiftedInstruction<'spec, 'bytes> {
 /// 每个实例持有一份已编译规范，磁盘文件只用于省去重复编译。
 pub struct PcodeLifter {
     spec: sleigh::CompiledSpec,
+    pub(crate) architecture: Architecture,
 }
 
 impl PcodeLifter {
     /// 规范固定保留在本 crate 的 sleigh 目录，无需外部 Ghidra 或环境变量。
     pub fn new(architecture: Architecture) -> Result<Self> {
         let language = match architecture {
+            Architecture::X86 => "x86/data/languages/x86.slaspec",
             Architecture::X64 => "x86/data/languages/x86-64.slaspec",
             Architecture::Arm | Architecture::Thumb => "ARM/data/languages/ARM7_le.slaspec",
             Architecture::Arm64 => "AARCH64/data/languages/AARCH64.slaspec",
@@ -69,6 +71,7 @@ impl PcodeLifter {
         };
         let mut context = spec.new_context();
         let fields: &[(&str, u64)] = match architecture {
+            Architecture::X86 => &[("addrsize", 1), ("opsize", 1)],
             Architecture::X64 => &[("longMode", 1), ("addrsize", 2), ("opsize", 1)],
             Architecture::Arm => &[("TMode", 0), ("LRset", 0)],
             Architecture::Thumb => &[("TMode", 1), ("LRset", 0)],
@@ -79,7 +82,19 @@ impl PcodeLifter {
             spec.set_context_field(&mut context, field.id, value)?;
         }
         spec.set_context_bytes(context)?;
-        Ok(Self { spec })
+        Ok(Self { spec, architecture })
+    }
+
+    // 架构只决定机器角色；VIP/VSP 仍由每条 VM 路径识别。
+    pub(crate) fn vm_registers(&self) -> (Varnode, Varnode, Varnode) {
+        let names = match self.architecture {
+            Architecture::X86 => ("ESP", "EIP", "EAX"),
+            Architecture::X64 => ("RSP", "RIP", "RAX"),
+            Architecture::Arm64 => ("sp", "pc", "x0"),
+            _ => panic!("当前 VM 前端不支持 {:?}", self.architecture),
+        };
+        let reg = |name| self.spec.register_varnode(self.spec.register(name).unwrap().id).unwrap();
+        (reg(names.0), reg(names.1), reg(names.2))
     }
 
     /// 暴露寄存器、空间和 userop 元数据；不复制为第二套状态。

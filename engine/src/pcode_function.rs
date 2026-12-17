@@ -1,13 +1,15 @@
 use std::{collections::{HashMap, VecDeque, hash_map::Entry}, rc::Rc};
+use crate::disasm::Architecture;
+use capstone::arch::arm64::Arm64Insn;
 use capstone::{arch::x86::{X86Insn, X86OperandType}, prelude::*};
 use crate::{Expr, PcodeSymbolicExecutor, StateKey, VM_CONTEXT, VM_PHASE, pe::Pe, pcode::{ContextDatabase, InstructionPcode, LiftedInstruction, Opcode, PcodeLifter, PcodeOp, Varnode}};
 
 mod handler_cfg;
+mod handler_lift;
+pub use handler_lift::{HandlerIr, LiftedBlock, Terminator};
 mod countdown;
 mod semantic;
 pub use semantic::HandlerSemantic;
-#[cfg(test)]
-mod symbolic_tests;
 
 const X86_JCC: [X86Insn; 16] = [
     X86Insn::X86_INS_JA, X86Insn::X86_INS_JAE, X86Insn::X86_INS_JB, X86Insn::X86_INS_JBE,
@@ -34,6 +36,10 @@ pub struct VM_Handler {
     pub is_entry: bool,
     /// 只有明确返回调用者才标记退出，未探索的节点也可能暂时没有后继。
     pub is_exit: bool,
+    /// 仅入口保留初始化保存区，按 VSP 起的地址递增排列，复用已有表达式。
+    pub entry_stack: Vec<Rc<Expr>>,
+    /// EXIT 局部执行的返回值；其中的初始内存引用指向该 Handler 执行前的栈。
+    pub exit_rax: Option<Rc<Expr>>,
 }
 
 /// P-code 函数及其分析资源。
@@ -59,6 +65,8 @@ impl PcodeFunction {
     /// 初始化和 Handler 按入口先进先出调度，单个任务内按机器指令顺序推进。
     pub fn explore_cfg(&mut self) {
         let executor = PcodeSymbolicExecutor { image: Rc::clone(&self.image) };
+        let (rsp, rip, _) = self.lifter.vm_registers();
+        let arm = self.lifter.architecture == Architecture::Arm64;
         let mut tasks = VecDeque::from([VM_CONTEXT::default()]);
         self.handler_cfg.clear();
         while let Some(mut vm) = tasks.pop_front() {
@@ -80,13 +88,13 @@ impl PcodeFunction {
                 let id = instruction.id().0;
                 let operand = x86.and_then(|x86| x86.operands().next()).map(|op| op.op_type);
                 let is_jmp_reg = id == X86Insn::X86_INS_JMP as u32 && matches!(operand, Some(X86OperandType::Reg(_)));
-                let indirect = (id == X86Insn::X86_INS_JMP as u32 || id == X86Insn::X86_INS_CALL as u32)
+                let indirect = x86.is_some() && (id == X86Insn::X86_INS_JMP as u32 || id == X86Insn::X86_INS_CALL as u32)
                     && !matches!(operand, Some(X86OperandType::Imm(_)));
                 let is_jcc = x86.is_some() && X86_JCC.iter().any(|&cc| id == cc as u32);
                 log::debug!("{instruction}");
 
-                // 在 MOV 改写目的寄存器之前辨认取数地址。常量折叠后不再有 Memory 节点可供反查。
-                if id == X86Insn::X86_INS_MOV as u32
+                // 分派偏移既可直接载入，也可在累加时读入。常量折叠前保留实际取数地址。
+                if (id == X86Insn::X86_INS_MOV as u32 || id == X86Insn::X86_INS_ADD as u32)
                     && let Some(x86) = x86
                     && let Some(src) = x86.operands().nth(1)
                     && src.size == 4 && let X86OperandType::Mem(mem) = src.op_type
@@ -95,14 +103,22 @@ impl PcodeFunction {
                     vip_read = Some((reg, va));
                 }
 
+                if let Some(a) = arch.arm64() && id == Arm64Insn::ARM64_INS_LDR as u32
+                    && let Some((reg, addr, data)) = self.arm_address(a, &vm, &executor)
+                    && data.size == 4 && let Some(va) = addr.as_const()
+                    && self.image.readonly_data_at_va(va as u64, 4).unwrap().is_some() {
+                    vip_read = Some((reg, va as u64));
+                }
                 let lifted = self.lift_instruction(&instruction, true);
                 for ins in &lifted {
                     let target = executor.updateIns(&mut vm.state_map, ins).expect("符号执行失败");
                     // 间接转移必须使用本条 IR 产生的目标，不能回退到顺序地址或上次的 RIP。
-                    if is_ret || indirect {
+                    if is_ret || indirect || (arm && target.is_some()) {
                         next_address = Some(Self::transfer_address(&instruction, target.as_deref(), ins.decoded.spec()));
                     }
-                    if vm.vm_phase == VM_PHASE::VM_INIT_CONTEXT && (is_ret || is_jmp_reg) {
+                    let arm_br = arm && id == Arm64Insn::ARM64_INS_BR as u32;
+                    if arm_br { executor.write_register(&mut vm.state_map, ins.decoded.spec(), rip, target.clone().unwrap()); }
+                    if vm.vm_phase == VM_PHASE::VM_INIT_CONTEXT && (is_ret || is_jmp_reg || arm_br) {
                         let spec = ins.decoded.spec();
                         // 正向取数后 VIP 增加 4，反向取数前已减 4。
                         vm.vip_reg = vip_read.and_then(|(reg, va)| {
@@ -112,8 +128,7 @@ impl PcodeFunction {
                         let complete = vm.is_init_complete(spec, target.as_deref());
                         log::debug!("VM_INIT_CONTEXT 检测 {instruction}，完成={complete}");
                         if complete {
-                            let rsp = spec.register_varnode(spec.register("RSP").unwrap().id).unwrap();
-                            vm.vsp_reg = vm.stack_register(&VM_CONTEXT::saved_base(rsp));
+                            vm.vsp_reg = vm.stack_register(&VM_CONTEXT::saved_base(spec, rsp));
                             if let Some(vip) = vm.vip_reg {
                                 let reg = spec.registers().nth(usize::from(spec.register_at(vip).unwrap())).unwrap();
                                 log::info!("VM_INIT_CONTEXT {current_address:#x}，VIP={} ({:#x})",
@@ -128,7 +143,7 @@ impl PcodeFunction {
                     if let Some(target) = &target { log::trace!("控制转移目标 {}", target.format(ins.decoded.spec())); }
                 }
                 // JMP/CALL 立即数由 Capstone 解析为绝对目标，CALL 压栈已由 updateIns 完成。
-                if (id == X86Insn::X86_INS_JMP as u32 || id == X86Insn::X86_INS_CALL as u32)
+                if x86.is_some() && (id == X86Insn::X86_INS_JMP as u32 || id == X86Insn::X86_INS_CALL as u32)
                     && let Some(X86OperandType::Imm(target)) = operand {
                     next_address = Some(target as u64);
                 }
@@ -157,7 +172,7 @@ impl PcodeFunction {
             return;
         };
         let spec = self.lifter.specification();
-        let rip_reg = spec.register_varnode(spec.register("RIP").expect("SLEIGH 缺少 RIP").id).unwrap();
+        let (rsp, rip_reg, _) = self.lifter.vm_registers();
         let read = |reg| u64::try_from(vm.state_map[&StateKey::Register(reg)].as_const().expect("任务入口不是常量")).unwrap();
         let single = branches.is_empty().then(|| ((read(vip_reg), read(rip_reg)), None));
         let mut pending = None;
@@ -174,7 +189,15 @@ impl PcodeFunction {
                 log::debug!("跳过重复入口 VIP:RIP = {vip:#x}:{rip:#x}");
                 continue;
             };
-            node.insert(VM_Handler { is_entry: source.is_none(), ..VM_Handler::default() });
+            let handler = node.insert(VM_Handler { is_entry: source.is_none(), ..VM_Handler::default() });
+            if handler.is_entry && vm.vsp_reg.is_some() {
+                let base = VM_CONTEXT::saved_base(spec, rsp);
+                for i in 0..VM_CONTEXT::saved_slots(spec) {
+                    let address = base.add_offset((i * rsp.size) as u128);
+                    let key = StateKey::Memory { space: spec.default_space(), address, size: rsp.size };
+                    handler.entry_stack.push(vm.state_map[&key].clone());
+                }
+            }
             if let Some((pair, cond)) = pending.replace(((vip,rip), condition)) {
                 let mut fork = vm.clone();
                 fork.select_branch(rip_reg, pair, cond);
@@ -240,10 +263,11 @@ impl PcodeFunction {
     fn explore_handler(&mut self, entry_address: u64, mut vm: VM_CONTEXT, tasks: &mut VecDeque<VM_CONTEXT>) {
         let executor = PcodeSymbolicExecutor { image: Rc::clone(&self.image) };
         let spec = self.lifter.specification();
-        let rsp = spec.register_varnode(spec.register("RSP").unwrap().id).unwrap();
-        let rip_reg = spec.register_varnode(spec.register("RIP").unwrap().id).unwrap();
-        let cf = spec.register_varnode(spec.register("CF").unwrap().id).unwrap();
-        let zf = spec.register_varnode(spec.register("ZF").unwrap().id).unwrap();
+        let (rsp, rip_reg, result_reg) = self.lifter.vm_registers();
+        let arm = self.lifter.architecture == Architecture::Arm64;
+        let word = rsp.size;
+        let cf = spec.register_varnode(spec.register(if arm { "CY" } else { "CF" }).unwrap().id).unwrap();
+        let zf = spec.register_varnode(spec.register(if arm { "ZR" } else { "ZF" }).unwrap().id).unwrap();
         let entry_sp = executor.read_register(&vm.state_map, spec, rsp);
         let entry_vsp = vm.vsp_reg.map(|reg| executor.read_register(&vm.state_map, spec, reg));
         let mut memory_op = None;
@@ -266,8 +290,8 @@ impl PcodeFunction {
             let (instruction, mut next_address) = self.disassemble_instruction(current_address);
             let detail = self.disassembler.insn_detail(&instruction).expect("读取 Handler 指令详情失败");
             let is_ret = detail.groups().contains(&capstone::InsnGroupId(capstone::InsnGroupType::CS_GRP_RET as u8));
-            let is_jmp = instruction.id() == capstone::InsnId(X86Insn::X86_INS_JMP as u32);
-            let is_x86_call = instruction.id() == capstone::InsnId(X86Insn::X86_INS_CALL as u32);
+            let is_jmp = if arm { instruction.id().0 == Arm64Insn::ARM64_INS_BR as u32 } else { instruction.id() == capstone::InsnId(X86Insn::X86_INS_JMP as u32) };
+            let is_x86_call = !arm && instruction.id() == capstone::InsnId(X86Insn::X86_INS_CALL as u32);
             let arch = detail.arch_detail();
             let x86 = arch.x86();
             let operand = x86.and_then(|x86| x86.operands().next()).map(|op| op.op_type);
@@ -279,6 +303,10 @@ impl PcodeFunction {
             // 在写回和别名合并前取证；有多个候选的复合操作不能按单条传送识别。
             if let (Some(x86), Some(vsp)) = (x86, &entry_vsp)
                 && let Some(op) = self.memory_effect(instruction.id(), x86, &vm, &handler_state_map, (&entry_sp, vsp), &executor) {
+                memory_op = Some(if memory_op.is_none() { op } else { HandlerSemantic::Unknown });
+            }
+            if let (Some(a), Some(vsp)) = (arch.arm64(), &entry_vsp)
+                && let Some(op) = self.arm_memory_effect(instruction.id(), a, &vm, &handler_state_map, (&entry_sp, vsp), &executor) {
                 memory_op = Some(if memory_op.is_none() { op } else { HandlerSemantic::Unknown });
             }
 
@@ -295,7 +323,22 @@ impl PcodeFunction {
             }
             // 工作栈检查的 CMP 和 Jcc 之间可能夹有 CALL、JMP、LEA。在 CMP 处恢复标志，
             // 后续按实际条件码跳过扩栈路径，不把所有 JA 都当作成立。
-            if instruction.id() == capstone::InsnId(X86Insn::X86_INS_CMP as u32) {
+            if arm && instruction.id().0 == Arm64Insn::ARM64_INS_CMP as u32 {
+                let spec = self.lifter.specification();
+                // AArch64 SUBS 的 C 表示无借位，SLEIGH 表达式为 rhs <= lhs。
+                let carry = executor.read_register(&vm.state_map, spec, cf);
+                let base = Rc::new(Expr::Input(rsp));
+                if let Expr::Op { opcode: Opcode::IntLessEqual, args, .. } = carry.as_ref()
+                    && args[0].size() == word
+                    && let Some(rhs) = crate::symbolic::distance(&args[0], &base)
+                    && let Some(lhs) = crate::symbolic::distance(&args[1], &base) {
+                    for state in [&mut vm.state_map, &mut handler_state_map] {
+                        executor.write_register(state, spec, cf, Expr::constant((lhs as i64 >= rhs as i64) as u128, 1));
+                        executor.write_register(state, spec, zf, Expr::constant((lhs == rhs) as u128, 1));
+                    }
+                }
+            }
+            if !arm && instruction.id() == capstone::InsnId(X86Insn::X86_INS_CMP as u32) {
                 let spec = self.lifter.specification();
                 let carry = executor.read_register(&vm.state_map, spec, cf);
                 if let Expr::Op { opcode: Opcode::IntLess, args, .. } = carry.as_ref()
@@ -303,6 +346,15 @@ impl PcodeFunction {
                     let (a, ai, am, ao) = crate::symbolic::aligned_address(&args[0]);
                     let (b, bi, bm, bo) = crate::symbolic::aligned_address(&args[1]);
                     let (_, si, sm, _) = crate::symbolic::aligned_address(&entry_sp);
+                    // x86 工作栈不一定向下对齐。只消解同一入口 ESP 上的栈内比较。
+                    if word == 4 && am == 0 && bm == 0 && a == b
+                        && matches!(a.map(Rc::as_ref), Some(Expr::Input(reg)) if *reg == rsp) {
+                        let (x, y) = (ao as i32, bo as i32);
+                        for state in [&mut vm.state_map, &mut handler_state_map] {
+                            executor.write_register(state, spec, cf, Expr::constant((x < y) as u128, 1));
+                            executor.write_register(state, spec, zf, Expr::constant((x == y) as u128, 1));
+                        }
+                    }
                     // 一侧是原栈上的虚拟栈指针，另一侧是从当前对齐工作栈计算的边界。
                     if matches!(a.map(Rc::as_ref), Some(Expr::Input(reg)) if *reg == rsp)
                         && a == b && sm != 0
@@ -319,6 +371,9 @@ impl PcodeFunction {
                         }
                     }
                 }
+            }
+            if arm && !is_ret && let Some(target) = &transfer {
+                next_address = Some(Self::transfer_address(&instruction, Some(target), self.lifter.specification()));
             }
             if is_jmp_imm || is_call_imm {
                 let Some(X86OperandType::Imm(target)) = operand else { unreachable!() };
@@ -342,13 +397,17 @@ impl PcodeFunction {
                 let spec = self.lifter.specification();
                 let sp = executor.read_register(&vm.state_map, spec, rsp);
                 // RET 从函数入口的原栈顶取回调用者地址，当前路径结束，不能顺序进入 RET 后的字节。
-                if is_ret && let Some(Expr::Memory { space, address, size: 8 }) = transfer.as_deref()
-                    && *space == spec.default_space() && address.as_ref() == &Expr::Input(rsp) {
+                if is_ret && match transfer.as_deref() {
+                    Some(Expr::Memory { space, address, size }) => !arm && *size == word && *space == spec.default_space() && address.as_ref() == &Expr::Input(rsp),
+                    Some(Expr::Input(reg)) => arm && spec.register("x30").and_then(|r| spec.register_varnode(r.id)) == Some(*reg),
+                    _ => false,
+                } {
                     log::info!("VM 退出 {instruction}，入口 {entry_address:#x}，返回调用者");
                     if let Some(entry) = entry {
                         let handler = self.handler_cfg.get_mut(&entry).unwrap();
                         handler.is_exit = true;
                         handler.semantic = HandlerSemantic::Exit;
+                        handler.exit_rax = Some(executor.read_register(&handler_state_map, spec, result_reg));
                     }
                     return;
                 }
@@ -369,7 +428,14 @@ impl PcodeFunction {
                             && matches!(args[1].as_ref(), Expr::Op { opcode: Opcode::IntZext, .. }) {
                             sum = &args[0];
                         }
-                        let Expr::Op { opcode: Opcode::IntAdd, args, size: 8 } = sum else { return false };
+                        let Expr::Op { opcode: Opcode::IntAdd, args, size } = sum else { return false };
+                        if *size != word { return false; }
+                        if word == 4 || arm {
+                            let Some(next) = executor.read_register(&vm.state_map, spec, vip).as_const() else { return false };
+                            let step = next.wrapping_sub(initial.as_const().unwrap());
+                            let step = if word == 4 { step as i32 as i64 } else { step as i64 };
+                            return args[1].as_const().is_some() && semantic::reads_stream(&args[0], vip, spec.default_space(), step);
+                        }
                         // 分派序列也可能使用自身中间的 RIP 相对地址作为新基址。
                         args[1].as_const().is_some_and(|base| base == entry_address as u128 ||
                             self.handler_cfg[&entry.unwrap()].instructions.iter().any(|ins| ins.address() as u128 == base))
@@ -378,7 +444,7 @@ impl PcodeFunction {
                     log::info!("Handler 结束 {instruction}，入口 {entry_address:#x}");
                     // 内存间接跳转的 BRANCHIND 只返回目标，不一定写 RIP。
                     executor.write_register(&mut vm.state_map, spec, rip_reg, Expr::constant(dest as u128, rip_reg.size));
-                    if let Some(next) = self.dispatch_vip(dest) && next != vip {
+                    if !arm && let Some(next) = self.dispatch_vip(dest) && next != vip {
                         log::debug!("VIP 轮转 {dest:#x}：{} → {}", spec.registers().nth(usize::from(spec.register_at(vip).unwrap())).unwrap().name(),
                             spec.registers().nth(usize::from(spec.register_at(next).unwrap())).unwrap().name());
                         vm.vip_reg = Some(next);
@@ -398,8 +464,8 @@ impl PcodeFunction {
                     if let Some(vsp) = &entry_vsp {
                         semantic = HandlerSemantic::recognize(&handler_state_map, &vm, vsp, (vip, initial), memory_op, spec.default_space());
                         if semantic == HandlerSemantic::PopVip {
-                            vm.vsp_reg = vm.stack_register(&vsp.add_offset(8));
-                            if let Some(observed) = next.as_const() {
+                            vm.vsp_reg = vm.stack_register(&vsp.add_offset(word as u128));
+                            if word == 8 && let Some(observed) = next.as_const() {
                                 exit = self.countdown_exit(entry.unwrap(), &vm, &entry_sp, observed as u64);
                             }
                         }
@@ -431,7 +497,7 @@ impl PcodeFunction {
     /// 从当前 VM 状态读取 RIP，集中处理 SLEIGH 寄存器定位与符号值查询。
     fn read_rip(&self, vm: &VM_CONTEXT, executor: &PcodeSymbolicExecutor) -> Rc<Expr> {
         let spec = self.lifter.specification();
-        let rip = spec.register_varnode(spec.register("RIP").expect("SLEIGH 缺少 RIP").id).unwrap();
+        let (_, rip, _) = self.lifter.vm_registers();
         executor.read_register(&vm.state_map, spec, rip)
     }
 
@@ -452,14 +518,17 @@ impl PcodeFunction {
         let address = instruction.address();
         let context = self.context.context_at(address);
         let spec = self.lifter.specification();
-        let mut lifted = if special_lift && instruction.id() == capstone::InsnId(X86Insn::X86_INS_PUSHFQ as u32) && spec.register("RIP").is_some() {
+        let x86 = matches!(self.lifter.architecture, Architecture::X86 | Architecture::X64);
+        let push_flags = if self.lifter.architecture == Architecture::X86 { X86Insn::X86_INS_PUSHFD } else { X86Insn::X86_INS_PUSHFQ };
+        let mut lifted = if special_lift && x86 && instruction.id().0 == push_flags as u32 {
+            let (rsp, _, _) = self.lifter.vm_registers();
             // 仍由 SLEIGH 解码，但跳过完整的 packflags / packeflags 展开。
             let decoded = sleigh::Decoder::new(spec).decode_one(address, instruction.bytes(), &context).unwrap_or_else(|e| panic!("PUSHFQ 解码失败 {address:#x}：{e}"));
             let mut pcode = InstructionPcode::new();
             let unique = spec.space("unique").unwrap().id;
             let bit = Varnode::new(unique, 0, 1);
-            let term = Varnode::new(unique, 8, 8);
-            let packed = Varnode::new(unique, 16, 8);
+            let term = Varnode::new(unique, 8, rsp.size);
+            let packed = Varnode::new(unique, 16, rsp.size);
             // 只把 Jcc 使用的五个标志打包到原位，其他位为零，不修改标志寄存器本身。
             for (name, shift) in [("CF", 0), ("PF", 2), ("ZF", 6), ("SF", 7), ("OF", 11)] {
                 let flag = spec.register_varnode(spec.register(name).unwrap().id).unwrap();
@@ -472,18 +541,43 @@ impl PcodeFunction {
                     pcode.ops.push(PcodeOp::new(Opcode::IntOr, Some(packed), vec![packed, term]));
                 }
             }
-            let rsp = spec.register_varnode(spec.register("RSP").unwrap().id).unwrap();
             let ram = Varnode::constant(usize::from(spec.default_space()) as u64, 4);
-            pcode.ops.push(PcodeOp::new(Opcode::IntSub, Some(rsp), vec![rsp, Varnode::constant(8, 8)]));
+            pcode.ops.push(PcodeOp::new(Opcode::IntSub, Some(rsp), vec![rsp, Varnode::constant(rsp.size as u64, rsp.size)]));
             pcode.ops.push(PcodeOp::new(Opcode::Store, None, vec![ram, rsp, packed]));
             vec![LiftedInstruction { decoded, pcode }]
         } else {
             self.lifter.lift(instruction.bytes(), address, &context).unwrap_or_else(|e| panic!("Lift 失败 {address:#x}：{e}"))
         };
-        if special_lift && instruction.id() == capstone::InsnId(X86Insn::X86_INS_JMP as u32) {
+        if special_lift && x86 && instruction.id().0 == X86Insn::X86_INS_BSR as u32 {
+            // 保留 SLEIGH 生成的取数、ZF 和目的寄存器回写。将位扫描回边改成定宽 LZCOUNT。
+            // 零源沿用当前 SLEIGH 的 bitIndex 初值 bits-1，不对未定义的硬件结果作额外假设。
+            let zf = spec.register_varnode(spec.register("ZF").unwrap().id).unwrap();
+            for ins in &mut lifted {
+                let ops = &mut ins.pcode.ops;
+                let Some(test) = ops.iter().position(|op| op.output == Some(zf) && op.opcode == Opcode::IntEqual) else { continue };
+                let Some(back) = ops.iter().rposition(|op| op.opcode == Opcode::Branch && op.inputs[0].is_constant()) else { continue };
+                let Some(copy) = ops.get(back+1).filter(|op| op.opcode == Opcode::Copy) else { continue };
+                let index = copy.inputs[0];
+                let src = ops[test].inputs[0];
+                if back <= test || index.space != spec.space("unique").unwrap().id || index.size != src.size
+                    || !matches!(src.size, 2 | 4 | 8) || ops[test].inputs[1] != Varnode::constant(0, src.size) { continue; }
+                let mask = Varnode::constant((8 * src.size - 1) as u64, src.size);
+                ops.splice(test+1..=back, [
+                    PcodeOp::new(Opcode::LzCount, Some(index), vec![src]),
+                    PcodeOp::new(Opcode::IntAnd, Some(index), vec![index, mask]),
+                    PcodeOp::new(Opcode::IntXor, Some(index), vec![index, mask]),
+                ]);
+                // 原循环的初始值不再使用，保留寻址和 LOAD。
+                if let Some(init) = ops[..test].iter().rposition(|op| op.output == Some(index)
+                    && op.opcode == Opcode::Copy && op.inputs.as_slice() == [mask]) {
+                    ops.remove(init);
+                }
+            }
+        }
+        if special_lift && x86 && instruction.id() == capstone::InsnId(X86Insn::X86_INS_JMP as u32) {
             let detail = self.disassembler.insn_detail(instruction).expect("读取 JMP 操作数失败");
             let arch_detail = detail.arch_detail();
-            if let Some(x86) = arch_detail.x86() && let Some(rip) = spec.register("RIP") {
+            if let Some(x86) = arch_detail.x86() && let Some(rip) = spec.register("RIP").or_else(|| spec.register("EIP")) {
                 let rip = spec.register_varnode(rip.id).unwrap();
                 let target = match x86.operands().next().expect("JMP 缺少目标操作数").op_type {
                     X86OperandType::Reg(reg) => {
@@ -508,9 +602,9 @@ impl PcodeFunction {
                 }
             }
         }
-        if special_lift && instruction.id() == capstone::InsnId(X86Insn::X86_INS_CALL as u32) {
+        if special_lift && x86 && instruction.id() == capstone::InsnId(X86Insn::X86_INS_CALL as u32) {
             let detail = self.disassembler.insn_detail(instruction).expect("读取 CALL 详情失败");
-            if detail.arch_detail().x86().is_some() && let Some(rip) = spec.register("RIP") {
+            if detail.arch_detail().x86().is_some() && let Some(rip) = spec.register("RIP").or_else(|| spec.register("EIP")) {
                 let rip = spec.register_varnode(rip.id).unwrap();
                 for instruction in &mut lifted {
                     for op in &mut instruction.pcode.ops {
@@ -527,7 +621,7 @@ impl PcodeFunction {
                 }
             }
         }
-        if special_lift && spec.register("RIP").is_some() {
+        if special_lift && x86 {
             let is_xchg = instruction.id() == capstone::InsnId(X86Insn::X86_INS_XCHG as u32);
             for instruction in &mut lifted {
                 // 单线程 VMP 分析无需总线锁，只移除 x86 的无参数同步标记。

@@ -5,8 +5,6 @@ use std::{collections::HashSet, rc::Rc};
 
 mod algebra;
 mod search;
-#[cfg(test)]
-mod tests;
 
 type E = Rc<Expr>;
 

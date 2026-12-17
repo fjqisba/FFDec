@@ -6,6 +6,8 @@ pub mod pcode;
 pub mod pcode_function;
 pub mod symbolic;
 pub mod vm_context;
+pub mod mir;
+pub mod hir;
 
 pub use pcode_function::{HandlerSemantic, PcodeFunction, VM_Handler};
 pub use symbolic::{Expr, PcodeSymbolicExecutor};

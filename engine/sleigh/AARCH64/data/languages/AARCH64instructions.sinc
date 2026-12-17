@@ -2527,7 +2527,7 @@ DecodeTMask32: "#"^tmask is b_31=0 & b_22=0 & b_1115=0x1e & b_1010 & b_1616
 # esize=64, len=6, levels=0x3f: 64 bits with b_1015+1 1s; rotate right b_1621; repeat 1 time
 # can't rotate 64 bits by multiplying, and can't shift by 64 bits all at once
 DecodeWMask64: "#"^wmask is b_31=1 & b_22=1 & b_1015 & b_1621
-[ wmask=((~((-1<<b_1015)<<1))>>b_1621)|((~((-1<<b_1015)<<1))<<(64-b_1621)); ]
+[ wmask=((~((-1<<b_1015)<<1))>>b_1621)|((~((-1<<b_1015)<<1))<<((64-b_1621)&0x3f)); ]
 { export * [const]:8 wmask; }
 
 # esize=64, len=6, levels=0x3f: 64 bits with |b_1015-b_1621|+1 1s; repeat 1 time

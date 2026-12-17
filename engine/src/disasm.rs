@@ -8,6 +8,7 @@ pub enum Architecture {
     Arm,
     Thumb,
     Arm64,
+    X86,
     X64,
 }
 
@@ -19,7 +20,10 @@ pub fn new(architecture: Architecture) -> CsResult<Capstone> {
         Architecture::Arm => Capstone::new().arm().mode(arch::arm::ArchMode::Arm).endian(capstone::Endian::Little).detail(true).build(),
         Architecture::Thumb => Capstone::new().arm().mode(arch::arm::ArchMode::Thumb).endian(capstone::Endian::Little).detail(true).build(),
         Architecture::Arm64 => Capstone::new().arm64().mode(arch::arm64::ArchMode::Arm).endian(capstone::Endian::Little).detail(true).build(),
-        Architecture::X64 => Capstone::new().x86().mode(arch::x86::ArchMode::Mode64).syntax(arch::x86::ArchSyntax::Intel).detail(true).build(),
+        Architecture::X86 | Architecture::X64 => {
+            let mode = if architecture == Architecture::X86 { arch::x86::ArchMode::Mode32 } else { arch::x86::ArchMode::Mode64 };
+            Capstone::new().x86().mode(mode).syntax(arch::x86::ArchSyntax::Intel).detail(true).build()
+        }
     }
 }
 

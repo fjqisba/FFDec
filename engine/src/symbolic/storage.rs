@@ -168,6 +168,36 @@ pub(crate) fn aligned_address(address: &Rc<Expr>) -> (Option<&Rc<Expr>>, u128, u
     (root, inner, cleared, outer)
 }
 
+// 将 base + (zext(index & mask) << shift) + offset 的索引变化量并入访问区间。
+// 不假设不同符号独立；若索引范围无法证明，仍按完整地址做别名判断。
+fn indexed_range(address: &Rc<Expr>) -> (Option<&Rc<Expr>>, u128, u128, u128, u128) {
+    let (base, offset) = address.base_offset();
+    if let Some(Expr::Op { opcode: Opcode::IntAdd, args, .. }) = base.map(Rc::as_ref) {
+        for (root, index) in [(&args[0], &args[1]), (&args[1], &args[0])] {
+            let (index, shift) = match index.as_ref() {
+                Expr::Op { opcode: Opcode::IntLeft, args, .. } => {
+                    let Some(shift) = args[1].as_const() else { continue };
+                    if shift >= (address.size() * 8) as u128 { continue; }
+                    (&args[0], shift)
+                }
+                _ => (index, 0),
+            };
+            let index = match index.as_ref() {
+                Expr::Op { opcode: Opcode::IntZext, args, .. } => &args[0],
+                _ => index,
+            };
+            let Expr::Op { opcode: Opcode::IntAnd, args, .. } = index.as_ref() else { continue };
+            let Some(mask) = args[1].as_const() else { continue };
+            let limit = u128::MAX >> (128 - address.size() * 8);
+            if mask > limit >> shift { continue; }
+            let (base, inner, align, outer) = aligned_address(root);
+            return (base, inner, align, outer.wrapping_add(offset), mask << shift);
+        }
+    }
+    let (base, inner, align, outer) = aligned_address(address);
+    (base, inner, align, outer, 0)
+}
+
 /// 只有证明两个半开区间完全不交才返回 true。差值按目标地址宽度回绕。
 pub(super) fn disjoint(a: &Rc<Expr>, len_a: usize, b: &Rc<Expr>, len_b: usize) -> bool {
     let mask = u128::MAX >> (128 - a.size() * 8);
@@ -192,9 +222,11 @@ pub(super) fn disjoint(a: &Rc<Expr>, len_a: usize, b: &Rc<Expr>, len_b: usize) -
         && (y.wrapping_sub(x) & mask) > max_a.saturating_add(len_a as u128 - 1) {
         return true;
     }
-    let (root_a, inner_a, align_a, outer_a) = aligned_address(a);
-    let (root_b, inner_b, align_b, outer_b) = aligned_address(b);
-    let (na, nb) = (len_a as u128, len_b as u128);
+    let (root_a, inner_a, align_a, outer_a, index_a) = indexed_range(a);
+    let (root_b, inner_b, align_b, outer_b, index_b) = indexed_range(b);
+    let na = (len_a as u128).saturating_add(index_a);
+    let nb = (len_b as u128).saturating_add(index_b);
+    if na > mask || nb > mask { return false; }
     // 两边共同已知的低位必须能重合。也覆盖对齐地址和绝对地址的比较。
     let common = align_a & align_b & mask;
     if (outer_a.wrapping_sub(outer_b) & common) >= nb && (outer_b.wrapping_sub(outer_a) & common) >= na {
@@ -216,70 +248,4 @@ fn select_alias(at: &Rc<Expr>, base: &Rc<Expr>, value: &Rc<Expr>, mut byte: Rc<E
         byte = Expr::ite(equal, Expr::extract(value, i, 1), byte);
     }
     byte
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn masked_address_range_excludes_only_proven_disjoint_bytes() {
-        let x = Rc::new(Expr::Input(Varnode::new(SpaceId::from(2usize), 0, 1)));
-        let index = Expr::op(Opcode::IntAnd, vec![x, Expr::constant(15, 1)], 1).unwrap();
-        let address = index.add_offset(0xf8);
-        // 起点可为 f8..ff 或 00..07，读 4 字节时最远到 0a。
-        for start in 0..=255u8 {
-            let other = Expr::constant(start as u128, 1);
-            let possible = (0..=15u8).any(|i| (0..4).any(|j| {
-                let byte = 0xf8u8.wrapping_add(i).wrapping_add(j);
-                byte.wrapping_sub(start) < 2
-            }));
-            assert_eq!(disjoint(&address, 4, &other, 2), !possible);
-            assert_eq!(disjoint(&other, 2, &address, 4), !possible);
-        }
-    }
-
-    #[test]
-    fn overlapping_ranges_wrap_and_match_concrete_bytes() {
-        let exec = PcodeSymbolicExecutor { image: Rc::new(crate::pe::Pe::new(std::env::current_exe().unwrap()).unwrap()) };
-        let space = SpaceId::from(1usize);
-        let mut state = HashMap::new();
-        let mut bytes = [0u8; 256];
-        // 独立字节数组作对照，验证跨越地址零点的分割、覆盖和非对齐读取。
-        for i in 0..32 {
-            let value = (i as u64 + 1) * 0x0102030405060708;
-            bytes[i*8..i*8+8].copy_from_slice(&value.to_le_bytes());
-            exec.write_memory(&mut state, space, Expr::constant((i*8) as u128, 1), Expr::constant(value as u128, 8));
-        }
-        for (start, size) in [(254, 6), (1, 2), (248, 12), (252, 5)] {
-            let value = 0x0123456789abcdef76543210u128;
-            exec.write_memory(&mut state, space, Expr::constant(start as u128, 1), Expr::constant(value, size));
-            for (i, b) in value.to_le_bytes()[..size].iter().enumerate() { bytes[(start+i)%256] = *b; }
-            for i in 240..264 {
-                let expected = u64::from_le_bytes(std::array::from_fn(|j| bytes[(i+j)%256]));
-                assert_eq!(exec.read_memory(&state, space, Expr::constant(i as u128, 1), 8).as_const(), Some(expected as u128));
-            }
-        }
-    }
-
-    #[test]
-    fn aligned_ranges_match_all_stack_residues() {
-        // 在 8 位环形地址空间上枚举原始地址，独立检查区间判据，包括越过 0xff。
-        let sp = Rc::new(Expr::Input(Varnode::new(SpaceId::from(2usize), 0, 1)));
-        let aligned = Expr::op(Opcode::IntAnd, vec![sp.add_offset(0xf8), Expr::constant(0xf0, 1)], 1).unwrap();
-        for (na, nb) in [(1, 1), (4, 8), (8, 1), (8, 8)] {
-            for offset in 0..=255u8 {
-                let slot = aligned.add_offset(offset as u128);
-                let overlap = (0..=255u8).any(|s| {
-                    let start = (s.wrapping_sub(8) & 0xf0).wrapping_add(offset);
-                    (0..na).any(|i| (0..nb).any(|j| s.wrapping_add(i as u8) == start.wrapping_add(j as u8)))
-                });
-                assert_eq!(disjoint(&sp, na, &slot, nb), !overlap, "offset={offset}, na={na}, nb={nb}");
-                assert_eq!(disjoint(&slot, nb, &sp, na), !overlap);
-            }
-        }
-        let end = aligned.add_offset(0xfc);
-        assert!(disjoint(&end, 4, &Expr::constant(0, 1), 1));
-        assert!(!disjoint(&end, 5, &Expr::constant(0, 1), 1));
-    }
 }
