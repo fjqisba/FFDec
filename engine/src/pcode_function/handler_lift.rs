@@ -314,7 +314,7 @@ impl Lifter<'_> {
             }
             // 只接受已验证指向本块后继的连续只读 RVA 表。用完整地址匹配，保留重复 case。
             if n != 4 || targets.len() < 2 { return Err("无法解析间接读表".into()); }
-            let base = image.header()?.image_base;
+            let base = image.linked_base()?;
             let mut valid = Expr::constant(0, 1);
             let mut result = Expr::constant(0, n);
             while let Some(bytes) = image.readonly_data_at_va(offset, n)? {

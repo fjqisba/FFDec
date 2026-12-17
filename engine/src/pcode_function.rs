@@ -2,7 +2,7 @@ use std::{collections::{HashMap, VecDeque, hash_map::Entry}, rc::Rc};
 use crate::disasm::Architecture;
 use capstone::arch::arm64::Arm64Insn;
 use capstone::{arch::x86::{X86Insn, X86OperandType}, prelude::*};
-use crate::{Expr, PcodeSymbolicExecutor, StateKey, VM_CONTEXT, VM_PHASE, pe::Pe, pcode::{ContextDatabase, InstructionPcode, LiftedInstruction, Opcode, PcodeLifter, PcodeOp, Varnode}};
+use crate::{Expr, PcodeSymbolicExecutor, StateKey, VM_CONTEXT, VM_PHASE, image::BinaryImage, pcode::{ContextDatabase, InstructionPcode, LiftedInstruction, Opcode, PcodeLifter, PcodeOp, Varnode}};
 
 mod handler_cfg;
 mod handler_lift;
@@ -46,8 +46,8 @@ pub struct VM_Handler {
 pub struct PcodeFunction {
     /// 原始函数入口 VA，后续探索不替换该入口。
     pub entry_address: u64,
-    /// 与 FFDec 共享同一份 PE，基址等文件信息从这里读取。
-    pub image: Rc<Pe>,
+    /// 与 FFDec 共享同一份映像。
+    pub image: Rc<BinaryImage>,
     pub disassembler: Rc<capstone::Capstone>,
     pub lifter: Rc<PcodeLifter>,
     /// 按虚拟指令入口 (VIP, RIP) 组织的流程图，节点在首次入队时建立。
@@ -57,7 +57,7 @@ pub struct PcodeFunction {
 }
 
 impl PcodeFunction {
-    pub fn new(entry_address: u64, image: Rc<Pe>, disassembler: Rc<capstone::Capstone>, lifter: Rc<PcodeLifter>) -> Self {
+    pub fn new(entry_address: u64, image: Rc<BinaryImage>, disassembler: Rc<capstone::Capstone>, lifter: Rc<PcodeLifter>) -> Self {
         let context = ContextDatabase::new(lifter.specification());
         Self { entry_address, image, disassembler, lifter, handler_cfg: HashMap::new(), context }
     }
@@ -504,7 +504,7 @@ impl PcodeFunction {
     /// 按地址读取一条 Capstone 指令，同时给出当前连续映射内的顺序后继地址。
     /// OwnedInsn 自己持有指令及详情，上层可直接使用，不依赖临时解码数组的生命周期。
     fn disassemble_instruction(&self, address: u64) -> (capstone::OwnedInsn<'static>, Option<u64>) {
-        let bytes = self.image.data_at_va(address).unwrap_or_else(|e| panic!("读取指令失败 {address:#x}：{e}"));
+        let bytes = self.image.code(address).unwrap_or_else(|e| panic!("读取指令失败 {address:#x}：{e}"));
         let instructions = self.disassembler.disasm_count(bytes, address, 1).unwrap_or_else(|e| panic!("反汇编失败 {address:#x}：{e}"));
         let instruction = instructions.iter().next().unwrap_or_else(|| panic!("无法解码指令 {address:#x}"));
         let size = instruction.bytes().len();

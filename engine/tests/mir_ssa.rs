@@ -5,15 +5,15 @@ use ffdec::{
     disasm::{self, Architecture},
     mir::*,
     pcode::PcodeLifter,
-    pe::Pe,
+    image::BinaryImage,
 };
 use std::rc::Rc;
 
 fn synthetic() -> PcodeFunction {
     let lifter = Rc::new(PcodeLifter::new(Architecture::X64).unwrap());
     let cs = Rc::new(disasm::new(Architecture::X64).unwrap());
-    let pe = Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap());
-    PcodeFunction::new(0x1000, pe, cs, lifter)
+    let image = Rc::new(BinaryImage::open(std::env::current_exe().unwrap()).unwrap());
+    PcodeFunction::new(0x1000, image, cs, lifter)
 }
 
 // 每轮交换两个 b64 并递减计数。退出条件读取本轮减一前的定义。

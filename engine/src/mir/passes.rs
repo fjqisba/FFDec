@@ -215,6 +215,7 @@ impl MirFunction {
         let width = self.bits(x);
         match op {
             Copy => return Ok(Some(x)),
+            Sub if self.constant_value(args[1]).is_some_and(BitConst::is_zero) => return Ok(Some(x)),
             // P-code 使用字节布尔值。还原分支直接消费的 b1，保留普通字节的非零测试。
             ICmp(Predicate::Ne)
                 if self.constant_value(args[1]).is_some_and(BitConst::is_zero)
@@ -384,7 +385,7 @@ impl MirFunction {
         }
         None
     }
-    fn cleanup(&mut self) -> Result<()> {
+    pub(crate) fn cleanup(&mut self) -> Result<()> {
         let mut live = HashSet::new();
         let mut todo: Vec<_> = self.blocks.iter().flat_map(|b| b.terminator.as_ref().unwrap().values()).collect();
         // State Phi 即便不改变内存也保留，遵循中层状态链约定。
@@ -394,6 +395,7 @@ impl MirFunction {
                     let i = self.insts[inst.0].as_ref().ok_or("使用已删除定义")?;
                     match &i.kind {
                         InstKind::Pure { args, .. } => todo.extend(args),
+                        InstKind::Effect {state,args,..} => {todo.push(*state);todo.extend(args);}
                         InstKind::Phi { incoming } => todo.extend(incoming.iter().map(|(_, v)| v)),
                     }
                 }
@@ -425,8 +427,13 @@ impl MirFunction {
                 if !active.insert(id) {
                     return Err("纯值依赖成环".into());
                 }
-                if let InstKind::Pure { args, .. } = &f.insts[id.0].as_ref().unwrap().kind {
-                    for v in args {
+                let deps = match &f.insts[id.0].as_ref().unwrap().kind {
+                    InstKind::Pure{args,..}=>args.clone(),
+                    InstKind::Effect{args,state,..}=>std::iter::once(*state).chain(args.iter().copied()).collect(),
+                    InstKind::Phi{..}=>unreachable!(),
+                };
+                {
+                    for v in deps {
                         if let ValueDef::Instruction { inst, .. } = f.values[v.0].def {
                             if members.contains(&inst) {
                                 visit(f, inst, members, emitted, active, out)?;
@@ -446,7 +453,7 @@ impl MirFunction {
         }
         Ok(())
     }
-    fn to_expr(&self, v: ValueId, atoms: &mut HashMap<u64, ValueId>, memo: &mut HashMap<ValueId, Rc<Expr>>) -> Option<Rc<Expr>> {
+    pub(super) fn to_expr(&self, v: ValueId, atoms: &mut HashMap<u64, ValueId>, memo: &mut HashMap<ValueId, Rc<Expr>>) -> Option<Rc<Expr>> {
         if let Some(e) = memo.get(&v) {
             return Some(e.clone());
         }

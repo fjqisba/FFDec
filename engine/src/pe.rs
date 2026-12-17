@@ -33,7 +33,7 @@ pub struct PeHeader {
 
 impl PeHeader {
     pub fn architecture(&self) -> &'static str {
-        match self.machine { 0x14c => "x86", 0x8664 => "x64", 0x1c0 => "ARM", 0x1c4 => "ARM Thumb-2", 0xaa64 => "ARM64", 0xa641 => "ARM64EC", _ => "Unknown" }
+        match self.machine { 0x14c => "x86", 0x8664 => "x64", 0x1c0 => "ARM", 0x1c2 => "Thumb", 0x1c4 => "ARM Thumb-2", 0xaa64 => "ARM64", 0xa641 => "ARM64EC", _ => "Unknown" }
     }
 }
 
@@ -59,7 +59,11 @@ pub struct Pe { bytes: Vec<u8> }
 
 impl Pe {
     pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
-        let pe = Self { bytes: std::fs::read(path)? };
+        Self::from_bytes(std::fs::read(path)?)
+    }
+
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
+        let pe = Self { bytes };
         pe.validate()?;
         Ok(pe)
     }
@@ -69,11 +73,16 @@ impl Pe {
     /// 根据 PE Machine 和实际分析入口选择解码模式。
     /// entry 使用调用方最终确定的 VA，保留 ARM 入口最低位的 Thumb 标记。
     pub fn architecture(&self, entry: u64) -> io::Result<Architecture> {
-        match self.header()?.machine {
+        let header = self.header()?;
+        match (header.machine, header.is_64) {
+            (0x14c | 0x1c0 | 0x1c2 | 0x1c4, true) | (0x8664 | 0xaa64, false) => return Err(invalid("PE Machine 与可选头位宽不匹配")),
+            _ => {}
+        }
+        match header.machine {
             0x14c => Ok(Architecture::X86),
             0x8664 => Ok(Architecture::X64),
             0xaa64 => Ok(Architecture::Arm64),
-            0x1c4 => Ok(Architecture::Thumb),
+            0x1c2 | 0x1c4 => Ok(Architecture::Thumb),
             0x1c0 if entry & 1 != 0 => Ok(Architecture::Thumb),
             0x1c0 => Ok(Architecture::Arm),
             machine => Err(invalid(&format!("不支持的反汇编架构：Machine={machine:#x}"))),

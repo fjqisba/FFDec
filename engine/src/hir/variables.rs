@@ -13,11 +13,18 @@ impl MirFunction {
             let block = &self.blocks[b.0];
             for id in block.phis.iter().chain(&block.body) {
                 let inst = self.insts[id.0].as_ref().unwrap();
+                if let InstKind::Effect { args, .. } = &inst.kind {
+                    for v in args {
+                        uses[v.0].push(None);
+                    }
+                    continue;
+                }
                 let dst = inst.results[0];
                 if self.values[dst.0].ty == Type::State {
                     continue;
                 }
                 match &inst.kind {
+                    InstKind::Effect { .. } => unreachable!(),
                     InstKind::Phi { incoming } => {
                         for &(e, v) in incoming {
                             uses[v.0].push(None);
@@ -62,6 +69,10 @@ impl MirFunction {
             for id in &block.body {
                 let inst = self.insts[id.0].as_ref().unwrap();
                 let v = inst.results[0];
+                if let InstKind::Effect { args, .. } = &inst.kind {
+                    operands[v.0] = expanded(args.clone(), &inline);
+                    continue;
+                }
                 let InstKind::Pure { args, .. } = &inst.kind else { unreachable!() };
                 inline[v.0] = uses[v.0] == [Some(b)];
                 if !inline[v.0] {
@@ -91,12 +102,17 @@ impl MirFunction {
                     }
                 };
                 for id in block.body.iter().rev() {
-                    let v = self.insts[id.0].as_ref().unwrap().results[0];
+                    let inst = self.insts[id.0].as_ref().unwrap();
+                    let v = inst.results[0];
                     if inline[v.0] {
                         continue;
                     }
-                    interfere(v, &live);
-                    live.remove(&v);
+                    for &dst in &inst.results {
+                        interfere(dst, &live);
+                    }
+                    for dst in &inst.results {
+                        live.remove(dst);
+                    }
                     live.extend(&operands[v.0]);
                 }
                 // 所有 Phi 同时定义，不能在考察后一个结果前先杀掉前一个结果。
@@ -182,10 +198,9 @@ impl MirFunction {
                         let down = (*op == PureOp::Sub) ^ step.bit(step.width - 1);
                         hints.insert(group[dst.0], if down { "remaining" } else { "index" });
                     } else if *op == PureOp::Add
-                        && self
-                            .blocks
-                            .iter()
-                            .any(|block| matches!(block.terminator, Some(Terminator::Return { value, .. }) if value == dst || value == v))
+                        && self.blocks.iter().any(
+                            |block| matches!(block.terminator, Some(Terminator::Return { value, .. }) if value == dst || value == v),
+                        )
                     {
                         hints.insert(group[dst.0], "acc");
                     }
@@ -220,6 +235,19 @@ impl MirFunction {
                 }
                 for m in &members[g] {
                     names[m.0] = name.clone();
+                }
+            }
+        }
+        for inst in self.insts.iter().flatten() {
+            if let InstKind::Effect { .. } = inst.kind {
+                for v in &inst.results {
+                    if self.values[v.0].ty != Type::State && names[v.0].is_empty() {
+                        let mut name = format!("out_{}", v.0);
+                        while !taken.insert(name.clone()) {
+                            name.push('_');
+                        }
+                        names[v.0] = name;
+                    }
                 }
             }
         }

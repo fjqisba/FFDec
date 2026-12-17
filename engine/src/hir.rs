@@ -15,6 +15,7 @@ pub enum Statement {
     If { condition: String, yes: Vec<Statement>, no: Vec<Statement> },
     Switch { index: String, cases: Vec<(BitConst, Vec<Statement>)>, default: Vec<Statement> },
     Unresolved(String),
+    Effect { pc: u64, text: String, call: bool },
 }
 pub struct HirFunction {
     pub name: String,
@@ -92,15 +93,27 @@ impl MirFunction {
             helpers: HashSet::new(),
         };
         let mut declared = HashSet::new();
+        let mut used = HashSet::new();
+        for b in &self.blocks {
+            used.extend(b.terminator.as_ref().unwrap().values());
+            for id in b.phis.iter().chain(&b.body) {
+                match &self.insts[id.0].as_ref().unwrap().kind {
+                    InstKind::Phi { incoming } => used.extend(incoming.iter().map(|a| a.1)),
+                    InstKind::Pure { args, .. } | InstKind::Effect { args, .. } => used.extend(args),
+                }
+            }
+        }
         for &b in &order {
             let block = &self.blocks[b.0];
             for id in block.phis.iter().chain(&block.body) {
-                let v = self.insts[id.0].as_ref().unwrap().results[0];
-                if let Type::Bits(n) = self.values[v.0].ty
-                    && !inline[v.0]
-                    && declared.insert(names[v.0].clone())
-                {
-                    h.variables.push((names[v.0].clone(), n));
+                for &v in &self.insts[id.0].as_ref().unwrap().results {
+                    if let Type::Bits(n) = self.values[v.0].ty
+                        && used.contains(&v)
+                        && !inline[v.0]
+                        && declared.insert(names[v.0].clone())
+                    {
+                        h.variables.push((names[v.0].clone(), n));
+                    }
                 }
             }
         }
@@ -110,6 +123,39 @@ impl MirFunction {
             }
             for id in &self.blocks[b.0].body {
                 let i = self.insts[id.0].as_ref().unwrap();
+                if let InstKind::Effect { op, args, .. } = &i.kind {
+                    use crate::mir::EffectOp::*;
+                    let a = args.iter().map(|v| self.c_value(*v, &names)).collect::<Result<Vec<_>>>()?;
+                    let outputs = i
+                        .results
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| used.contains(v) && self.values[v.0].ty != Type::State)
+                        .map(|(k, v)| match op {
+                            Call { clobbers, .. } => format!("{}:{}", names[v.0], clobbers[k].0),
+                            _ => names[v.0].clone(),
+                        })
+                        .collect::<Vec<_>>();
+                    let lhs = if outputs.is_empty() { String::new() } else { format!("{} = ", outputs.join(", ")) };
+                    let text = match op {
+                        Load { bits } => {
+                            ctype(*bits)?;
+                            h.helpers.insert(("load".into(), *bits));
+                            format!("{lhs}ff_load{bits}({})", a[0])
+                        }
+                        Store => {
+                            let bits = self.bits(args[1]);
+                            ctype(bits)?;
+                            h.helpers.insert(("store".into(), bits));
+                            format!("ff_store{bits}({}, {})", a[0], a[1])
+                        }
+                        Call { indirect, .. } => {
+                            format!("{lhs}{}({}, [{}])", if *indirect { "call_indirect" } else { "call" }, a[0], a[1..].join(", "))
+                        }
+                    };
+                    h.body.push(Statement::Effect { pc: i.origins.first().map_or(0, |o| o.0), text, call: matches!(op, Call { .. }) });
+                    continue;
+                }
                 let InstKind::Pure { op, args } = &i.kind else { unreachable!() };
                 let v = i.results[0];
                 let ty = self.bits(v);
@@ -200,7 +246,14 @@ impl MirFunction {
         Ok(out)
     }
 
-    fn c_expression(&self, op: &PureOp, args: &[ValueId], a: &[String], ty: u32, helpers: &mut HashSet<(String, u32)>) -> Result<String> {
+    fn c_expression(
+        &self,
+        op: &PureOp,
+        args: &[ValueId],
+        a: &[String],
+        ty: u32,
+        helpers: &mut HashSet<(String, u32)>,
+    ) -> Result<String> {
         use PureOp::*;
         let to = ctype(ty)?;
         let width = self.bits(args[0]);
@@ -284,13 +337,25 @@ impl MirFunction {
 }
 impl HirFunction {
     pub fn to_c(&self) -> Result<String> {
-        let mut out = String::from(
-            "/* Generated from protected machine code by FFDec; integer-return contract. */\n#include <stdint.h>\n#include <stdlib.h>\n\n",
-        );
+        self.render(false)
+    }
+    pub fn pseudocode(&self) -> Result<String> {
+        self.render(true)
+    }
+    fn render(&self, diagnostic: bool) -> Result<String> {
+        let mut out = String::from("/* FFDec: integer-return contract. */\n#include <stdint.h>\n#include <stdlib.h>\n\n");
         let mut helpers: Vec<_> = self.helpers.iter().collect();
         helpers.sort();
         for (name, n) in helpers {
             let body = match name.as_str() {
+                "load" => {
+                    writeln!(out, "extern {} ff_load{n}(uint64_t address);", ctype(*n)?).unwrap();
+                    continue;
+                }
+                "store" => {
+                    writeln!(out, "extern void ff_store{n}(uint64_t address, {} value);", ctype(*n)?).unwrap();
+                    continue;
+                }
                 "shl" => format!("return c >= {n} ? 0 : (x << c) & UINT64_C({:#x});", mask(*n)),
                 "lshr" => format!("return c >= {n} ? 0 : x >> c;"),
                 "ashr" => format!(
@@ -326,10 +391,15 @@ impl HirFunction {
         if !self.variables.is_empty() {
             out.push('\n');
         }
-        fn emit(out: &mut String, body: &[Statement], depth: usize) -> Result<()> {
+        fn emit(out: &mut String, body: &[Statement], depth: usize, diagnostic: bool) -> Result<()> {
             let pad = "  ".repeat(depth);
             for (pos, s) in body.iter().enumerate() {
                 match s {
+                    Statement::Effect { pc, text, call } if diagnostic || !call => {
+                        writeln!(out, "{pad}{text};  /* {pc:#x} */").unwrap()
+                    }
+                    Statement::Effect { pc, .. } => return Err(format!("Incomplete: {pc:#x} 缺少调用契约，只输出诊断伪代码").into()),
+                    Statement::Unresolved(e) if diagnostic => writeln!(out, "{pad}residual_exit({e});").unwrap(),
                     Statement::Label(n) => {
                         // C11 中标签不能直接修饰变量声明。
                         let empty = if matches!(body.get(pos + 1), Some(Statement::Assign { .. })) { " ;" } else { "" };
@@ -344,27 +414,30 @@ impl HirFunction {
                     Statement::Unresolved(e) => return Err(format!("伪代码包含未解析目标 {e}，不能输出为可执行 C").into()),
                     Statement::If { condition, yes, no } => {
                         writeln!(out, "{pad}if ({condition})\n{pad}{{").unwrap();
-                        emit(out, yes, depth + 1)?;
+                        emit(out, yes, depth + 1, diagnostic)?;
                         writeln!(out, "{pad}}}\n{pad}else\n{pad}{{").unwrap();
-                        emit(out, no, depth + 1)?;
+                        emit(out, no, depth + 1, diagnostic)?;
                         writeln!(out, "{pad}}}").unwrap();
                     }
                     Statement::Switch { index, cases, default } => {
                         writeln!(out, "{pad}switch ({index})\n{pad}{{").unwrap();
                         for (c, body) in cases {
                             writeln!(out, "{pad}  case {}: {{", literal(c)?).unwrap();
-                            emit(out, body, depth + 2)?;
+                            emit(out, body, depth + 2, diagnostic)?;
                             writeln!(out, "{pad}  }}").unwrap();
                         }
                         writeln!(out, "{pad}  default: {{").unwrap();
-                        emit(out, default, depth + 2)?;
+                        emit(out, default, depth + 2, diagnostic)?;
                         writeln!(out, "{pad}  }}\n{pad}}}").unwrap();
                     }
                 }
             }
             Ok(())
         }
-        emit(&mut out, &self.body, 1)?;
+        emit(&mut out, &self.body, 1, diagnostic)?;
+        if diagnostic {
+            out.insert_str(0, "/* Diagnostic pseudocode only. Calls list ABI live-ins, not inferred signatures. */\n");
+        }
         out.push_str("}\n");
         Ok(out)
     }

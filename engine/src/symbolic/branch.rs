@@ -3,15 +3,15 @@
 use super::Expr;
 use crate::{
     pcode::{Opcode, Varnode},
-    pe::Pe,
+    image::BinaryImage,
 };
 use std::{collections::HashMap, rc::Rc};
 
 // 0/1 为布尔常量；其它编号仅在一次求解中有效。按位交错排列不同输入，便于处理加减进位。
 #[derive(Default)]
 pub(super) struct Bits<'a> {
-    // 纯位向量证明不依赖 PE；只有原来的分派分析允许读映像。
-    image: Option<(&'a Pe, Varnode, sleigh::SpaceId)>,
+    // 纯位向量证明不依赖具体文件格式；只有分派分析允许读映像。
+    image: Option<(&'a BinaryImage, Varnode, sleigh::SpaceId)>,
     budget: Option<usize>,
     exhausted: bool,
     guard: usize,
@@ -404,17 +404,21 @@ impl Bits<'_> {
     // 按输出位划分可行路径，不枚举输入空间。相同结果对应的输入自动归入同一组。
     fn split(&mut self, bits: &[usize], guard: usize) -> Vec<(u64, usize)> {
         // 在展开前证明地址落在镜像内，未约束的寄存器不能当作跳转表索引枚举。
-        assert_eq!(bits.len(), 64);
-        let h = self.image.unwrap().0.header().unwrap();
-        let mut below = |bound: u64| {
-            let mut less = 0;
-            for (i, &b) in bits.iter().enumerate() {
-                less = if bound & (1 << i) == 0 { self.select(b, 0, less) } else { self.select(b, less, 1) };
-            }
-            less
-        };
-        let (lo, hi) = (below(h.image_base), below(h.image_base + u64::from(h.size_of_image)));
-        let inside = self.select(lo, 0, hi);
+        assert!(matches!(bits.len(), 32 | 64));
+        let mut inside = 0;
+        for range in self.image.unwrap().0.mapped_ranges().unwrap() {
+            let mut below = |bound: u64| {
+                if bits.len() == 32 && bound > u32::MAX as u64 { return 1; }
+                let mut less = 0;
+                for (i, &b) in bits.iter().enumerate() {
+                    less = if bound & (1 << i) == 0 { self.select(b, 0, less) } else { self.select(b, less, 1) };
+                }
+                less
+            };
+            let (lo, hi) = (below(range.start), below(range.end));
+            let mapped = self.select(lo, 0, hi);
+            inside = self.select(mapped, 1, inside);
+        }
         assert_eq!(self.select(inside, 0, guard), 0, "路径条件无法约束分派地址到镜像内");
         let mut values = vec![(0, guard)];
         for (i, &bit) in bits.iter().enumerate().rev() {
@@ -458,7 +462,7 @@ impl Expr {
     pub(crate) fn branch_targets(
         &self,
         path: Option<&Rc<Self>>,
-        image: &Pe,
+        image: &BinaryImage,
         rsp: Varnode,
         ram: sleigh::SpaceId,
     ) -> Vec<(u64, Rc<Self>)> {

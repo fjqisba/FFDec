@@ -39,12 +39,14 @@ impl MirFunction {
                     return fail("指令属于多个位置");
                 }
                 let inst = self.insts.get(id.0).and_then(|v| v.as_ref()).ok_or("MIR 引用了已删除指令")?;
-                if inst.results.len() != 1 {
-                    return fail("当前操作应有一个结果");
+                if inst.results.is_empty() || !matches!(inst.kind, InstKind::Effect { .. }) && inst.results.len() != 1 {
+                    return fail("指令结果数量错误");
                 }
-                let result = self.values.get(inst.results[0].0).ok_or("MIR 结果越界")?;
-                if !matches!(result.def,ValueDef::Instruction{inst:owner,result:0} if owner==*id) {
-                    return fail("结果反向索引");
+                for (k, v) in inst.results.iter().enumerate() {
+                    let result = self.values.get(v.0).ok_or("MIR 结果越界")?;
+                    if !matches!(result.def,ValueDef::Instruction{inst:owner,result} if owner==*id && result==k) {
+                        return fail("结果反向索引");
+                    }
                 }
                 if pos < b.phis.len() {
                     if !matches!(inst.kind, InstKind::Phi { .. }) {
@@ -105,8 +107,16 @@ impl MirFunction {
         }
         let available = |v: ValueId, b: BlockId, pos: usize| -> Result<()> {
             let value = self.values.get(v.0).ok_or("MIR use 越界")?;
-            if let ValueDef::Instruction { inst, .. } = value.def {
+            if let ValueDef::Parameter(i) = value.def
+                && self.parameters.get(i).is_none_or(|p| p.value != v)
+            {
+                return Err("使用已移除的入口参数".into());
+            }
+            if let ValueDef::Instruction { inst, result } = value.def {
                 let (def, p) = owners.get(&inst).ok_or("MIR 使用已删除定义")?;
+                if self.insts[inst.0].as_ref().unwrap().results.get(result) != Some(&v) {
+                    return Err("MIR 使用错误的结果索引".into());
+                }
                 if !dom[b.0].contains(def) || (*def == b && *p >= pos) {
                     return Err(format!("MIR 定义不支配使用 v{} bb{}", v.0, b.0).into());
                 }
@@ -115,6 +125,7 @@ impl MirFunction {
         };
         for (i, b) in self.blocks.iter().enumerate() {
             let mut states = Vec::new();
+            let mut latest = if i == self.entry.0 { Some(state_params[0].value) } else { None };
             for (pos, id) in b.phis.iter().chain(&b.body).enumerate() {
                 let inst = self.insts[id.0].as_ref().unwrap();
                 let ty = &self.values[inst.results[0].0].ty;
@@ -132,7 +143,22 @@ impl MirFunction {
                         }
                         if *ty == Type::State {
                             states.push(inst.results[0]);
+                            latest = Some(inst.results[0]);
                         }
+                    }
+                    InstKind::Effect { op, state, args } => {
+                        if Some(*state) != latest {
+                            return fail("效果读取旧 State");
+                        }
+                        available(*state, BlockId(i), pos)?;
+                        for &v in args {
+                            available(v, BlockId(i), pos)?;
+                        }
+                        let types = op.types(&args.iter().map(|v| self.values[v.0].ty.clone()).collect::<Vec<_>>())?;
+                        if !types.iter().eq(inst.results.iter().map(|v| &self.values[v.0].ty)) {
+                            return fail("效果结果类型或数量不一致");
+                        }
+                        latest = inst.results.last().copied();
                     }
                     InstKind::Pure { op, args } => {
                         for v in args {
@@ -159,7 +185,7 @@ impl MirFunction {
             for v in t.values() {
                 available(v, BlockId(i), usize::MAX)?;
             }
-            if t.state() != expected_state {
+            if t.state() != latest.unwrap_or(expected_state) {
                 return fail("终结指令使用错误的 State");
             }
             for id in &b.phis {
@@ -174,7 +200,9 @@ impl MirFunction {
                 }
             }
             match t {
-                Terminator::Branch { condition, .. } if self.values[condition.0].ty != Type::Bits(1) => return fail("分支条件不是 b1"),
+                Terminator::Branch { condition, .. } if self.values[condition.0].ty != Type::Bits(1) => {
+                    return fail("分支条件不是 b1");
+                }
                 Terminator::Return { value, .. } if self.values[value.0].ty != Type::Bits(self.return_bits) => {
                     return fail("返回契约不一致");
                 }

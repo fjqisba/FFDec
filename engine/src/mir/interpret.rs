@@ -3,6 +3,15 @@ use super::*;
 impl MirFunction {
     /// 不调用 Expr 化简器。每次入块先取全部 Phi 输入，再同时提交。
     pub fn evaluate(&self, inputs: &[BitConst]) -> Result<BitConst> {
+        self.evaluate_with(inputs, |pc, op, _| Err(format!("Incomplete: {pc:#x} 缺少效果模型 {op:?}").into()))
+    }
+
+    /// 每次动态效果只调用一次模型。模型持有内存及调用事件；错误立即终止而不执行后续指令。
+    pub fn evaluate_with(
+        &self,
+        inputs: &[BitConst],
+        mut effect: impl FnMut(u64, &EffectOp, &[BitConst]) -> Result<Vec<BitConst>>,
+    ) -> Result<BitConst> {
         self.verify()?;
         let mut values = vec![None; self.values.len()];
         let mut args = inputs.iter();
@@ -42,12 +51,31 @@ impl MirFunction {
             }
             for id in &b.body {
                 let inst = self.insts[id.0].as_ref().unwrap();
-                let InstKind::Pure { op, args } = &inst.kind else { unreachable!() };
+                let args = match &inst.kind {
+                    InstKind::Pure { args, .. } | InstKind::Effect { args, .. } => args,
+                    _ => unreachable!(),
+                };
                 let a = args
                     .iter()
                     .map(|v| values[v.0].clone().ok_or_else(|| format!("未定义值 {}", v.0).into()))
                     .collect::<Result<Vec<_>>>()?;
-                values[inst.results[0].0] = Some(op.evaluate(&a)?);
+                match &inst.kind {
+                    InstKind::Pure { op, .. } => values[inst.results[0].0] = Some(op.evaluate(&a)?),
+                    InstKind::Effect { op, .. } => {
+                        let pc = inst.origins.first().map_or(0, |o| o.0);
+                        let data = effect(pc, op, &a)?;
+                        if data.len() + 1 != inst.results.len() {
+                            return Err(format!("{pc:#x} 效果模型返回数量错误").into());
+                        }
+                        for (&id, v) in inst.results.iter().zip(data) {
+                            if self.values[id.0].ty != Type::Bits(v.width) {
+                                return Err(format!("{pc:#x} 效果模型返回位宽错误").into());
+                            }
+                            values[id.0] = Some(v);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
             let next = match b.terminator.as_ref().unwrap() {
                 Terminator::Return { value, .. } => return values[value.0].clone().ok_or_else(|| "缺失返回值".into()),

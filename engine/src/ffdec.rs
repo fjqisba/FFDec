@@ -1,26 +1,42 @@
-use std::path::PathBuf;
-use std::rc::Rc;
-use crate::pe::Pe;
-use crate::disasm;
-use crate::pcode::PcodeLifter;
 use crate::PcodeFunction;
+use crate::disasm::Architecture;
+use crate::pcode::PcodeLifter;
+use crate::{
+    image::BinaryImage,
+    mir::{EffectOp, InstKind, MirFunction, Terminator},
+    native::{self, NativeFunction},
+    pcode::Result,
+};
+use std::rc::Rc;
+use std::{
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protect {
+    OLLVM,
+    VMP,
+}
 
 /// 一次工作的目标参数，通过 Go 传入核心。
 #[derive(Debug)]
 pub struct FFDecParams {
+    pub protect: Protect,
     /// 目标二进制文件路径。
     pub binary_path: PathBuf,
-    /// 镜像基址；None 表示未指定。
+    /// 传运行时地址时，PE 填模块基址，ELF 填加载偏移；None 表示使用链接 VA。
     pub image_base: Option<u64>,
-    /// 入口绝对虚拟地址（VA）；None 表示未指定。
+    /// 函数 VA；None 采用文件头入口。没有默认入口的共享库需指定地址。
     pub entry_address: Option<u64>,
 }
 
 /// FFDec 核心，统一承接工作入口。
 #[derive(Default)]
 pub struct FFDec {
-    /// 当前工作的 PE 文件，与函数共享同一对象。
-    pub image: Option<Rc<Pe>>,
+    /// 两个前端与符号执行器共享同一份输入映像。
+    pub image: Option<Rc<BinaryImage>>,
     /// 当前目标的 Capstone 引擎，直接提供原生解码和指令详情。
     pub disassembler: Option<Rc<capstone::Capstone>>,
     /// 纯 Rust SLEIGH 前端，独立生成 P-code。
@@ -39,23 +55,96 @@ impl FFDec {
     pub fn Go(&mut self, params: FFDecParams) {
         log::info!("目标文件：{}", params.binary_path.display());
         log::debug!("镜像基址：{:x?}，入口地址：{:x?}", params.image_base, params.entry_address);
-        self.function = None;
-        self.image = None;
-        self.disassembler = None;
-        self.lifter = None;
-        let image = Rc::new(Pe::new(&params.binary_path).expect("PE 加载失败"));
-        let header = image.header().expect("PE 头部解析失败");
-        let image_base = params.image_base.unwrap_or(header.image_base);
-        let entry = params.entry_address.unwrap_or_else(|| image_base.checked_add(header.entry_rva as u64).expect("入口地址溢出"));
-        let architecture = image.architecture(entry).expect("PE 架构识别失败");
-        let disassembler = Rc::new(disasm::new(architecture).expect("Capstone 初始化失败"));
-        log::info!("Capstone 解码模式：{architecture:?}");
-        let lifter = Rc::new(PcodeLifter::new(architecture).expect("SLEIGH 初始化失败"));
-        self.function = Some(PcodeFunction::new(entry, Rc::clone(&image), Rc::clone(&disassembler), Rc::clone(&lifter)));
-        log::info!("创建 PcodeFunction，入口：{entry:#x}");
-        self.function.as_mut().expect("PcodeFunction 尚未初始化").explore_cfg();
-        self.disassembler = Some(disassembler);
-        self.lifter = Some(lifter);
-        self.image = Some(image);
+        *self = Self::default();
+        let image = Rc::new(BinaryImage::open(&params.binary_path).expect("映像加载失败"));
+        let (entry, end) = image.entry(params.entry_address, params.image_base).expect("入口解析失败");
+        let (cs, lifter) = image.decoders(entry).expect("目标架构初始化失败");
+        let disassembler = Rc::new(cs);
+        self.image = Some(image.clone());
+        self.disassembler = Some(disassembler.clone());
+        self.lifter = Some(lifter.clone());
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("temp_data");
+        let dir = base.join(match params.protect {
+            Protect::OLLVM => "ollvm",
+            Protect::VMP => "decompile",
+        });
+        fs::create_dir_all(&dir).expect("创建输出目录失败");
+        log::info!("保护类型：{:?}，输出：{}", params.protect, dir.display());
+        // 当前两个默认样本的整数返回值均为 32 位，独立于机器地址宽度。
+        let (ir, summary) = match params.protect {
+            Protect::OLLVM => {
+                let code = NativeFunction::decode_with(&image, entry, end, &disassembler, lifter).expect("原生 CFG 解码失败");
+                let start = code.entry;
+                let (blocks, edges) = code.counts();
+                let bound = end.map(|v| format!("{v:#x}")).unwrap_or_else(|| "unknown".to_string());
+                let summary = format!(
+                    "entry={start:#x} end={bound} instructions={} pcode={} blocks={blocks} edges={edges}",
+                    code.instruction_count, code.op_count
+                );
+                native::write_graph(&dir, "native.raw", &code.dot()).expect("导出原生 CFG 失败");
+                (code.lift_mir(32).expect("原生 MIR 导入失败"), summary)
+            }
+            Protect::VMP => {
+                assert!(
+                    !matches!(lifter.architecture, Architecture::Arm | Architecture::Thumb),
+                    "已识别 {:?}，VMP 尚不支持该架构的保存区",
+                    lifter.architecture
+                );
+                let function = self.function.insert(PcodeFunction::new(entry, image, disassembler, lifter));
+                function.explore_cfg();
+                let prefix = dir.join(format!("handler_cfg_{:X}", function.entry_address));
+                function.write_handler_cfg(prefix).expect("导出 Handler CFG 失败");
+                let summary = format!("entry={entry:#x} handlers={}", function.handler_cfg.len());
+                (function.lift_mir(32).expect("Handler Lift 失败"), summary)
+            }
+        };
+        log::info!("{summary}");
+        fs::write(dir.join("function.raw.mir"), ir.text()).unwrap();
+        let ir = if params.protect == Protect::OLLVM {
+            let (plan, dispatch) = ir.analyze_dispatch().expect("分派分析失败");
+            fs::write(dir.join("dispatch.md"), dispatch).unwrap();
+            ir.apply_dispatch(plan).expect("重建控制流失败")
+        } else {
+            ir
+        };
+        Self::export(ir, &dir, params.protect, &summary).expect("MIR 优化或输出失败");
+    }
+
+    fn export(mut f: MirFunction, dir: &Path, protect: Protect, summary: &str) -> Result<()> {
+        let report = f.optimize()?;
+        let mut coverage = String::new();
+        for inst in f.insts.iter().flatten() {
+            if let InstKind::Effect { op: EffectOp::Call { indirect, .. }, args, .. } = &inst.kind {
+                let target = f.constant_value(args[0]).map(|value| value.hex()).unwrap_or_else(|| format!("%{}", args[0].0));
+                writeln!(
+                    coverage,
+                    "{:#x} {} {target}: unknown call contract",
+                    inst.origins.first().map_or(0, |origin| origin.0),
+                    if *indirect { "call_indirect" } else { "call" }
+                )?;
+            }
+        }
+        let outcome = format!(
+            "recovered blocks={} edges={} branches={}",
+            f.blocks.len(),
+            f.edges.len(),
+            f.blocks.iter().filter(|b| matches!(b.terminator, Some(Terminator::Branch { .. }))).count()
+        );
+        log::info!("{outcome}");
+        fs::write(dir.join("passes.txt"), format!("{summary}\n{outcome}\n{report:#?}\n"))?;
+        fs::write(dir.join("function.mir"), f.text())?;
+        if protect == Protect::OLLVM {
+            native::write_graph(dir, "native.recovered", &f.native_dot())?;
+        }
+        let hir = f.lower_hir()?;
+        match hir.to_c() {
+            Ok(text) => fs::write(dir.join("function.c"), text)?,
+            Err(reason) => {
+                fs::write(dir.join("function.pseudo.c"), hir.pseudocode()?)?;
+                fs::write(dir.join("incomplete.txt"), format!("{reason}\n{coverage}"))?;
+                log::warn!("{reason}");
+            }
+        }
+        Ok(())
     }
 }

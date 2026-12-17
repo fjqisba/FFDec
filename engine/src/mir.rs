@@ -5,6 +5,7 @@ mod interpret;
 mod passes;
 mod text;
 pub mod types;
+mod unflatten;
 mod verify;
 pub use passes::PassReport;
 pub use types::{BitConst, Predicate, PureOp, Type};
@@ -33,9 +34,40 @@ pub struct Value {
     pub def: ValueDef,
 }
 #[derive(Clone, Debug)]
+pub enum EffectOp {
+    Load {
+        bits: u32,
+    },
+    Store,
+    /// args[0] 是目标，随后为 ABI 输入；结果依序为可能被调用修改的机器值。
+    Call {
+        indirect: bool,
+        clobbers: Vec<(String, u32)>,
+    },
+}
+impl EffectOp {
+    fn types(&self, args: &[Type]) -> Result<Vec<Type>> {
+        use Type::*;
+        if !matches!(args.first(), Some(Bits(32 | 64))) {
+            return Err("效果地址必须为 b32/b64".into());
+        }
+        let mut results = match self {
+            Self::Load { bits } if args.len() == 1 && *bits > 0 && bits % 8 == 0 => vec![Bits(*bits)],
+            Self::Store if matches!(args, [_,Bits(n)] if *n>0 && n%8==0) => vec![],
+            Self::Call { clobbers, .. } if args.iter().all(|ty| matches!(ty, Bits(_))) && clobbers.iter().all(|(_, n)| *n > 0) => {
+                clobbers.iter().map(|(_, w)| Bits(*w)).collect()
+            }
+            _ => return Err("非法访存或调用契约".into()),
+        };
+        results.push(State);
+        Ok(results)
+    }
+}
+#[derive(Clone, Debug)]
 pub enum InstKind {
     Phi { incoming: Vec<(EdgeId, ValueId)> },
     Pure { op: PureOp, args: Vec<ValueId> },
+    Effect { op: EffectOp, state: ValueId, args: Vec<ValueId> },
 }
 #[derive(Clone, Debug)]
 pub struct Inst {
@@ -156,6 +188,30 @@ impl MirFunction {
     pub fn phi(&mut self, block: BlockId, ty: Type) -> ValueId {
         self.insert(block, InstKind::Phi { incoming: vec![] }, ty, true)
     }
+    pub fn effect(&mut self, block: BlockId, op: EffectOp, state: ValueId, args: Vec<ValueId>) -> Result<Vec<ValueId>> {
+        if self.values[state.0].ty != Type::State {
+            return Err("效果缺少 State".into());
+        }
+        let types = op.types(&args.iter().map(|v| self.values[v.0].ty.clone()).collect::<Vec<_>>())?;
+        let id = InstId(self.insts.len());
+        let results: Vec<_> = types
+            .into_iter()
+            .enumerate()
+            .map(|(result, ty)| {
+                let v = ValueId(self.values.len());
+                self.values.push(Value { ty, def: ValueDef::Instruction { inst: id, result } });
+                v
+            })
+            .collect();
+        self.insts.push(Some(Inst {
+            kind: InstKind::Effect { op, state, args },
+            results: results.clone(),
+            origins: self.blocks[block.0].origins.clone(),
+        }));
+        self.blocks[block.0].body.push(id);
+        self.revision += 1;
+        Ok(results)
+    }
     fn insert(&mut self, block: BlockId, kind: InstKind, ty: Type, phi: bool) -> ValueId {
         let id = InstId(self.insts.len());
         let value = ValueId(self.values.len());
@@ -185,6 +241,10 @@ impl MirFunction {
             match &mut inst.kind {
                 InstKind::Phi { incoming } => incoming.iter_mut().for_each(|(_, v)| replace(v)),
                 InstKind::Pure { args, .. } => args.iter_mut().for_each(replace),
+                InstKind::Effect { args, state, .. } => {
+                    replace(state);
+                    args.iter_mut().for_each(replace);
+                }
             }
         }
         for b in &mut self.blocks {

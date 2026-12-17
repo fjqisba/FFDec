@@ -3,7 +3,7 @@ use ffdec::{
     disasm::{self, Architecture},
     mir::BitConst,
     pcode::{ContextDatabase, PcodeLifter},
-    pe::Pe,
+    image::BinaryImage,
 };
 use std::rc::Rc;
 
@@ -14,8 +14,8 @@ fn x86_stack_argument_survives_handler_and_mir_lift() {
     let cs = Rc::new(disasm::new(arch).unwrap());
     let lifter = Rc::new(PcodeLifter::new(arch).unwrap());
     let spec = lifter.specification();
-    let pe = Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap());
-    let mut f = PcodeFunction::new(0x1000, pe, cs, lifter.clone());
+    let image = Rc::new(BinaryImage::open(std::env::current_exe().unwrap()).unwrap());
+    let mut f = PcodeFunction::new(0x1000, image, cs, lifter.clone());
     let esp = Rc::new(Expr::Input(spec.register_varnode(spec.register("ESP").unwrap().id).unwrap()));
     let mut ops: Vec<_> = (0..9).map(|i| PopSlot { offset: i*4, size: 4 }).collect();
     ops.extend([PushVsp, PushImm { value: 4, size: 4 }, Add(4), Load(4), Exit]);
@@ -49,7 +49,7 @@ fn arm64_extract_low_word_and_return_through_lr() {
     let lifter = PcodeLifter::new(arch).unwrap();
     let spec = lifter.specification();
     let ctx = ContextDatabase::new(spec);
-    let exec = ffdec::PcodeSymbolicExecutor { image: Rc::new(Pe::new(std::env::current_exe().unwrap()).unwrap()) };
+    let exec = ffdec::PcodeSymbolicExecutor { image: Rc::new(BinaryImage::open(std::env::current_exe().unwrap()).unwrap()) };
     let reg = |name| spec.register_varnode(spec.register(name).unwrap().id).unwrap();
     let mut state = std::collections::HashMap::new();
     exec.write_register(&mut state, spec, reg("x8"), Expr::constant(0xfedcba9887654321, 8));

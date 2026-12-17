@@ -1,0 +1,312 @@
+//! 两个前端共用的 Loader。格式由文件签名决定，处理器由文件头及 ARM 模式位决定。
+use crate::{
+    disasm::{self, Architecture},
+    pcode::{PcodeLifter, Result},
+    pe::Pe,
+};
+use std::{collections::BTreeSet, ops::Range, path::Path, rc::Rc};
+
+pub enum BinaryImage {
+    Pe(Pe),
+    Elf(ElfImage),
+}
+
+#[derive(Debug)]
+struct Segment {
+    va: u64,
+    offset: u64,
+    file: u64,
+    mem: u64,
+    flags: u32,
+}
+pub struct ElfImage {
+    bytes: Vec<u8>,
+    arch: Architecture,
+    entry: u64,
+    segments: Vec<Segment>,
+    symbols: Vec<(String, u64, u64)>,
+    relocations: Vec<(u64, u64)>,
+    dynamic: bool,
+}
+
+fn range(data: &[u8], off: u64, size: u64) -> Result<&[u8]> {
+    let end = off.checked_add(size).ok_or("ELF 范围溢出")?;
+    data.get(usize::try_from(off)?..usize::try_from(end)?).ok_or_else(|| "ELF 数据被截断".into())
+}
+fn field(data: &[u8], off: u64, size: u64) -> Result<u64> {
+    let mut b = [0; 8];
+    b[..size as usize].copy_from_slice(range(data, off, size)?);
+    Ok(u64::from_le_bytes(b))
+}
+
+impl ElfImage {
+    pub fn parse(bytes: Vec<u8>) -> Result<Self> {
+        if !bytes.starts_with(b"\x7fELF") || bytes.get(5) != Some(&1) || !matches!(field(&bytes, 16, 2)?, 2 | 3) {
+            return Err("需要小端 ELF ET_DYN/ET_EXEC".into());
+        }
+        let (arch, w) = match (bytes[4], field(&bytes, 18, 2)?) {
+            (1, 3) => (Architecture::X86, 4u64),
+            (1, 40) => (Architecture::Arm, 4),
+            (2, 62) => (Architecture::X64, 8),
+            (2, 183) => (Architecture::Arm64, 8),
+            (class, machine) => return Err(format!("不支持的 ELF 架构或位宽：class={class} machine={machine:#x}").into()),
+        };
+        let entry = field(&bytes, 24, w)?;
+        let wide = w == 8;
+        let hdr = if wide { 54 } else { 42 };
+        let table = |off: u64, stride: u64, count: u64, min: u64| -> Result<Vec<&[u8]>> {
+            if count == 0 {
+                return Ok(vec![]);
+            }
+            if stride < min {
+                return Err("ELF 表项过短".into());
+            }
+            Ok(range(&bytes, off, stride.checked_mul(count).ok_or("ELF 表长溢出")?)?.chunks_exact(stride as usize).collect())
+        };
+        let ph = table(field(&bytes, 24 + w, w)?, field(&bytes, hdr, 2)?, field(&bytes, hdr + 2, 2)?, if wide { 56 } else { 32 })?;
+        let mut segments = vec![];
+        let mut dynamic = false;
+        for p in ph {
+            let kind = field(p, 0, 4)?;
+            dynamic |= kind == 2;
+            if kind != 1 {
+                continue;
+            }
+            let seg = Segment {
+                va: field(p, 2 * w, w)?,
+                offset: field(p, w, w)?,
+                file: field(p, 4 * w, w)?,
+                mem: field(p, 5 * w, w)?,
+                flags: field(p, if wide { 4 } else { 24 }, 4)? as u32,
+            };
+            if seg.file > seg.mem || seg.va.checked_add(seg.mem).is_none() {
+                return Err("非法 PT_LOAD 区间".into());
+            }
+            range(&bytes, seg.offset, seg.file)?;
+            segments.push(seg);
+        }
+        if segments.is_empty() {
+            return Err("没有 PT_LOAD".into());
+        }
+        let sections =
+            table(field(&bytes, 24 + 2 * w, w)?, field(&bytes, hdr + 4, 2)?, field(&bytes, hdr + 6, 2)?, if wide { 64 } else { 40 })?;
+        let mut symbols = vec![];
+        let mut relocations = vec![];
+        for s in &sections {
+            let kind = field(s, 4, 4)?;
+            if !matches!(kind, 2 | 11 | 4 | 9) {
+                continue;
+            }
+            let stride = field(s, if wide { 56 } else { 36 }, w)?;
+            let offset = field(s, 8 + 2 * w, w)?;
+            let size = field(s, 8 + 3 * w, w)?;
+            if stride == 0 || size % stride != 0 {
+                return Err("ELF 表项尺寸不一致".into());
+            }
+            let records = table(offset, stride, size / stride, if matches!(kind, 2 | 11) { 8 + 2 * w } else { 2 * w })?;
+            if matches!(kind, 4 | 9) {
+                for r in records {
+                    let va = field(r, 0, w)?;
+                    relocations.push((va, va.saturating_add(w)));
+                }
+                continue;
+            }
+            let link = field(s, 8 + 4 * w, 4)? as usize;
+            let strings = sections.get(link).ok_or("符号表字符串索引越界")?;
+            let names = range(&bytes, field(strings, 8 + 2 * w, w)?, field(strings, 8 + 3 * w, w)?)?;
+            for r in records {
+                let info = if wide { 4 } else { 12 };
+                if field(r, info, 1)? & 15 != 2 || field(r, info + 2, 2)? == 0 {
+                    continue;
+                }
+                let text = names.get(field(r, 0, 4)? as usize..).ok_or("符号名称越界")?;
+                let name = std::str::from_utf8(&text[..text.iter().position(|c| *c == 0).ok_or("符号名未终止")?])?;
+                symbols.push((name.to_string(), field(r, w, w)?, field(r, 2 * w, w)?));
+            }
+        }
+        Ok(Self { bytes, arch, entry, segments, symbols, relocations, dynamic })
+    }
+    fn segment(&self, va: u64, len: u64) -> Result<&Segment> {
+        let end = va.checked_add(len).ok_or("VA 越界")?;
+        let mut it = self.segments.iter().filter(|s| s.va <= va && end <= s.va + s.mem);
+        let s = it.next().ok_or("VA 不在连续 PT_LOAD 范围内")?;
+        if it.next().is_some() {
+            return Err("多个 PT_LOAD 覆盖 VA".into());
+        }
+        Ok(s)
+    }
+    pub fn read(&self, va: u64, len: usize) -> Result<Vec<u8>> {
+        let s = self.segment(va, len as u64)?;
+        if s.flags & 4 == 0 {
+            return Err("ELF 区段不可读".into());
+        }
+        let delta = va - s.va;
+        let size = s.file.saturating_sub(delta).min(len as u64);
+        let mut result = range(&self.bytes, s.offset + delta.min(s.file), size)?.to_vec();
+        result.try_reserve(len - result.len())?;
+        result.resize(len, 0);
+        Ok(result)
+    }
+    pub fn readonly(&self, va: u64, len: usize) -> Result<Option<&[u8]>> {
+        if len == 0 || !self.segments.iter().any(|s| va >= s.va && va.checked_add(len as u64).is_some_and(|end| end <= s.va + s.mem)) {
+            return Ok(None);
+        }
+        let s = self.segment(va, len as u64)?;
+        // 动态装载还可能有 RELR、Android packed relocations；未完整解析时不折叠其数据。
+        if self.dynamic
+            || s.flags & 6 != 4
+            || va - s.va + len as u64 > s.file
+            || self.relocations.iter().any(|&(a, b)| va < b && a < va + len as u64)
+        {
+            return Ok(None);
+        }
+        Ok(Some(range(&self.bytes, s.offset + (va - s.va), len as u64)?))
+    }
+}
+
+impl BinaryImage {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::parse(std::fs::read(path)?)
+    }
+
+    pub fn parse(bytes: Vec<u8>) -> Result<Self> {
+        match bytes.as_slice() {
+            [0x7f, b'E', b'L', b'F', ..] => Ok(Self::Elf(ElfImage::parse(bytes)?)),
+            [b'M', b'Z', ..] => Ok(Self::Pe(Pe::from_bytes(bytes)?)),
+            _ => Err("无法识别文件格式：需要 PE 或 ELF 文件头".into()),
+        }
+    }
+
+    pub fn format(&self) -> &'static str {
+        match self {
+            Self::Pe(_) => "PE",
+            Self::Elf(_) => "ELF",
+        }
+    }
+
+    /// PE 运行时基址对应首选 ImageBase，ELF 使用 load bias。内部始终使用链接 VA。
+    pub fn entry(&self, address: Option<u64>, image_base: Option<u64>) -> Result<(u64, Option<u64>)> {
+        let va = match (address, image_base) {
+            (Some(addr), Some(base)) => {
+                let relative = addr.checked_sub(base).ok_or("入口 VA 低于指定基址")?;
+                self.linked_base()?.checked_add(relative).ok_or("入口地址溢出")?
+            }
+            (Some(addr), None) => addr,
+            (None, _) => match self {
+                Self::Pe(p) => {
+                    let h = p.header()?;
+                    if h.entry_rva == 0 { None } else { Some(h.image_base.checked_add(h.entry_rva as u64).ok_or("PE 入口地址溢出")?) }
+                }
+                Self::Elf(e) => (e.entry != 0).then_some(e.entry),
+            }
+            .ok_or("映像没有默认入口，请指定 FFDecParams.entry_address")?,
+        };
+        self.function(Some(va), None)
+    }
+
+    pub(crate) fn decoders(&self, entry: u64) -> Result<(capstone::Capstone, Rc<PcodeLifter>)> {
+        let arch = self.architecture(entry)?;
+        log::info!("Loader: {} / {arch:?}，入口 {entry:#x}", self.format());
+        Ok((disasm::new(arch)?, Rc::new(PcodeLifter::new(arch)?)))
+    }
+
+    pub(crate) fn mapped_ranges(&self) -> Result<Vec<Range<u64>>> {
+        match self {
+            Self::Pe(p) => {
+                let h = p.header()?;
+                let end = h.image_base.checked_add(h.size_of_image as u64).ok_or("PE 映像范围溢出")?;
+                Ok(std::iter::once(h.image_base..end).collect())
+            }
+            Self::Elf(e) => Ok(e.segments.iter().map(|s| s.va..s.va + s.mem).collect()),
+        }
+    }
+
+    pub(crate) fn readonly_data_at_va(&self, va: u64, size: usize) -> Result<Option<&[u8]>> {
+        match self {
+            Self::Pe(p) => Ok(p.readonly_data_at_va(va, size)?),
+            Self::Elf(e) => e.readonly(va, size),
+        }
+    }
+
+    pub(crate) fn linked_base(&self) -> Result<u64> {
+        match self {
+            Self::Pe(p) => Ok(p.header()?.image_base),
+            Self::Elf(_) => Ok(0),
+        }
+    }
+    pub fn architecture(&self, va: u64) -> Result<Architecture> {
+        Ok(match self {
+            Self::Elf(e)
+                if e.arch == Architecture::Arm
+                    && (va & 1 != 0
+                        || e.symbols.iter().any(|s| s.1 & 1 != 0 && s.1 & !1 == va)
+                        || e.entry & 1 != 0 && e.entry & !1 == va) =>
+            {
+                Architecture::Thumb
+            }
+            Self::Elf(e) => e.arch,
+            Self::Pe(p) => p.architecture(va)?,
+        })
+    }
+    pub fn function(&self, va: Option<u64>, name: Option<&str>) -> Result<(u64, Option<u64>)> {
+        let symbols = match self {
+            Self::Elf(e) => e.symbols.as_slice(),
+            Self::Pe(_) => &[],
+        };
+        let start = match (va, name) {
+            (Some(v), None) => v,
+            (None, Some(n)) => {
+                let addrs: BTreeSet<_> = symbols.iter().filter(|s| s.0 == n).map(|s| s.1).collect();
+                if addrs.len() != 1 {
+                    return Err(format!("函数符号 {n} 缺失或不唯一").into());
+                }
+                *addrs.first().unwrap()
+            }
+            _ => return Err("定位原生函数需要地址或符号名，二者只能指定一个".into()),
+        };
+        // 保留 Thumb 标记到选择解码器时，读取代码和计算函数末尾使用真实偶地址。
+        let arch = self.architecture(start)?;
+        let mask = if arch == Architecture::Thumb { !1 } else { u64::MAX };
+        let pc = start & mask;
+        if matches!(arch, Architecture::Arm64 | Architecture::Arm) && pc % 4 != 0 {
+            return Err(format!("未对齐的 {arch:?} 入口 {pc:#x}").into());
+        }
+        let bytes = self.code(pc)?;
+        let min = match arch {
+            Architecture::Arm | Architecture::Arm64 => 4,
+            Architecture::Thumb => 2,
+            _ => 1,
+        };
+        if bytes.len() < min {
+            return Err("入口处的指令被截断".into());
+        }
+        let sizes: BTreeSet<_> = symbols.iter().filter(|s| s.1 & mask == pc && s.2 > 0).map(|s| s.2).collect();
+        if sizes.len() > 1 {
+            return Err("函数符号大小冲突".into());
+        }
+        let end = sizes.first().map(|s| pc.checked_add(*s).ok_or("函数末尾溢出")).transpose()?;
+        Ok((start, end))
+    }
+    pub fn code(&self, va: u64) -> Result<&[u8]> {
+        match self {
+            Self::Elf(e) => {
+                let s = e.segment(va, 1)?;
+                if s.flags & 1 == 0 || va - s.va >= s.file {
+                    return Err(format!("{va:#x} 不在可执行文件字节中").into());
+                }
+                range(&e.bytes, s.offset + (va - s.va), s.file - (va - s.va))
+            }
+            Self::Pe(p) => {
+                let rva = va.checked_sub(p.header()?.image_base).ok_or("非法 PE VA")?;
+                if !p
+                    .sections()?
+                    .iter()
+                    .any(|s| s.characteristics & 0x20000000 != 0 && rva.wrapping_sub(s.virtual_address as u64) < s.raw_size as u64)
+                {
+                    return Err(format!("{va:#x} 不在可执行节").into());
+                }
+                Ok(p.data_at_va(va)?)
+            }
+        }
+    }
+}
