@@ -32,6 +32,19 @@ fn image(code: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+fn conditional_compare_has_no_skipped_temporary_input() {
+    // cmp x0,#0; ccmp x1,#0,#4,ne; cset w0,ne; ret
+    let words = [0xf100001f, 0xfa401824, 0x1a9f07e0, 0xd65f03c0];
+    let img = BinaryImage::Elf(ElfImage::parse(image(&words)).unwrap());
+    let mut f = NativeFunction::decode(&img, 0x2100, None).unwrap().lift_mir(32).unwrap();
+    f.optimize().unwrap();
+    for (a, b) in [(0, 0), (0, 1), (1, 0), (1, 2), (1, 1u128 << 63)] {
+        let out = f.evaluate(&[BitConst::new(64, a), BitConst::new(64, b)]).unwrap();
+        assert_eq!(out.as_u128(), Some((a != 0 && b != 0) as u128));
+    }
+}
+
+#[test]
 fn mapped_bytes_and_zero_fill_are_distinct() {
     let bytes = image(&[0xd65f03c0]);
     let elf = ElfImage::parse(bytes.clone()).unwrap();

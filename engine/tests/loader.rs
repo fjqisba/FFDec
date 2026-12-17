@@ -71,6 +71,38 @@ fn elf(machine: u16, wide: bool, entry: u64, code: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn relocatable_code_uses_explicit_section_offsets() {
+    let mut b = vec![0; 0x140];
+    b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    for (off, n, x) in [
+        (16, 2, 1u64),
+        (18, 2, 183),
+        (40, 8, 64),
+        (58, 2, 64),
+        (60, 2, 3),
+        (0x84, 4, 1),
+        (0x88, 8, 7),
+        (0x98, 8, 0x100),
+        (0xa0, 8, 4),
+        (0x100, 4, 0xd65f03c0),
+    ] {
+        put(&mut b, off, n, x);
+    }
+    let image = BinaryImage::parse(b.clone()).unwrap();
+    assert_eq!(image.entry(Some(0), None).unwrap(), (0, None));
+    assert_eq!(image.code(0).unwrap(), 0xd65f03c0u32.to_le_bytes());
+    assert!(image.code(4).is_err());
+    // 另有分配节或代码节仍需重定位时，不把未链接地址当成真实代码。
+    for (off, n, x) in [(0xc4, 4, 4), (0xd8, 8, 0x110), (0xe0, 8, 24), (0xec, 4, 1), (0xf8, 8, 24)] {
+        put(&mut b, off, n, x)
+    }
+    assert!(BinaryImage::parse(b.clone()).is_err());
+    put(&mut b, 0xc4, 4, 1);
+    put(&mut b, 0xc8, 8, 3);
+    assert!(BinaryImage::parse(b).is_err());
+}
+
+#[test]
 fn format_and_machine_are_independent() {
     use Architecture::*;
     for (coff, em, wide, arch) in [(0x14c, 3, false, X86), (0x8664, 62, true, X64), (0xaa64, 183, true, Arm64), (0x1c0, 40, false, Arm)] {

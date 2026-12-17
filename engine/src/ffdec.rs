@@ -69,6 +69,14 @@ impl FFDec {
             Protect::VMP => "decompile",
         });
         fs::create_dir_all(&dir).expect("创建输出目录失败");
+        if params.protect == Protect::OLLVM && matches!(image.as_ref(),BinaryImage::Elf(e) if e.is_object()) {
+            let object_dir = dir.join(params.binary_path.file_stem().unwrap());
+            fs::create_dir_all(&object_dir).expect("创建对象输出目录失败");
+            if native::object::recover(&image, &disassembler, lifter.clone(), entry, &object_dir).expect("对象分派恢复失败") {
+                log::info!("对象分析输出：{}", object_dir.display());
+                return;
+            }
+        }
         log::info!("保护类型：{:?}，输出：{}", params.protect, dir.display());
         // 当前两个默认样本的整数返回值均为 32 位，独立于机器地址宽度。
         let (ir, mut summary) = match params.protect {

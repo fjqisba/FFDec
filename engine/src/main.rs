@@ -5,9 +5,10 @@ fn main() {
 
     let params = FFDecParams {
         protect: Protect::OLLVM,
-        binary_path: "D:/Work/ACE/libtprt.so".into(),
+        binary_path: "D:/Work/ACE/scan_000_key_27CEB35F.o".into(),
         image_base: None,
-        entry_address: Some(0x25D1C),
+        // 自包含 ET_REL 的入口是 .text 节内偏移，0 是有效入口。
+        entry_address: Some(0),
     };
 
     FFDec::new().Go(params);

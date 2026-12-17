@@ -296,6 +296,38 @@ impl Import<'_> {
                 return Err("嵌套微控制流需要独立分块".into());
             }
             match p.opcode {
+                CallOther
+                    if self.arch == Architecture::Arm64
+                        && a.len() == 5
+                        && a[0].is_constant()
+                        && self.spec.pcode_ops().nth(a[0].offset as usize) == Some("NEON_ext")
+                        && a[4] == Varnode::constant(1, 1) =>
+                {
+                    // EXT 从 Vn:Vm 字节串取窗口；低地址是 Vn，不能用逐 lane 移位替代。
+                    let dst = p.output.ok_or("NEON_ext 缺少结果")?;
+                    let offset = self.read(a[3])?;
+                    let offset = self
+                        .f
+                        .constant_value(offset)
+                        .and_then(BitConst::as_u128)
+                        .or_else(|| {
+                            ins.ops[..i]
+                                .iter()
+                                .rev()
+                                .find(|q| q.output == Some(a[3]))
+                                .filter(|q| q.opcode == SubPiece && q.inputs[0].is_constant() && q.inputs[1].offset == 0)
+                                .map(|q| q.inputs[0].offset as u128)
+                        })
+                        .ok_or("NEON_ext 需要立即数")?;
+                    if offset >= dst.size as u128 || a[1].size != dst.size || a[2].size != dst.size {
+                        return Err("NEON_ext 操作数不匹配".into());
+                    }
+                    let lo = self.read(a[1])?;
+                    let hi = self.read(a[2])?;
+                    let pair = self.op(PureOp::Concat, vec![hi, lo])?;
+                    let result = self.slice(pair, offset as u32 * 8, dst.size as u32 * 8)?;
+                    self.write(dst, result)?;
+                }
                 // BX LR 切换的是调用者的 ISA 模式，不改变当前函数的整数返回值。
                 // 仅处理已被 SLEIGH 确认为 Return 的指令，其余模式切换不可直接忽略。
                 CallOther
@@ -385,7 +417,11 @@ impl Import<'_> {
                     let args = a.iter().map(|&v| self.read(v)).collect::<Result<_>>()?;
                     let width = (dst.size * 8) as u32;
                     let mut val = self.pure(code, args, width)?;
-                    if let Some((_, c)) = skip {
+                    // CCMP 跳过的是纯运算尾段。unique 在指令结束时失效，
+                    // 跳过路径无需读取其旧值；只有可见寄存器写入需要 Select。
+                    if let Some((end, c)) = skip
+                        && !(end == ins.ops.len() && dst.space == self.spec.space("unique").unwrap().id)
+                    {
                         let old = self.read(dst)?;
                         val = self.resize(val, width)?;
                         val = self.op(PureOp::Select, vec![c, old, val])?;
@@ -449,9 +485,17 @@ impl NativeFunction {
             ctx.block = b;
             let mut term = None;
             for ins in &block.code {
-                term = ctx.instruction(ins, &blocks).map_err(|e| format!("原生 Lift {:#x} {}: {e}", ins.pc, ins.text))?;
+                if let Some(t) = ctx.instruction(ins, &blocks).map_err(|e| format!("原生 Lift {:#x} {}: {e}", ins.pc, ins.text))? {
+                    if term.replace(t).is_some() {
+                        return Err(format!("块 {pc:#x} 包含多个终结指令").into());
+                    }
+                }
             }
             let b = ctx.block;
+            // 分派特化时，谓词可能在尾部存储之前就绪；两臂都必须消费最终的效果链。
+            if let Some(Terminator::Branch { state, .. }) = &mut term {
+                *state = ctx.states[b.0];
+            }
             // 未能静态确认的 BR 继续沿 residual 退出；候选目标按实际读取的 PC 匹配。
             if let Some(Terminator::ResidualExit { selector, state }) = term
                 && block.code.last().unwrap().ops.last().is_some_and(|op| op.opcode == Opcode::BranchInd)

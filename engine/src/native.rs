@@ -13,6 +13,7 @@ use std::{
     rc::Rc,
 };
 mod lift;
+pub(crate) mod object;
 
 struct MachineInst {
     pc: u64,

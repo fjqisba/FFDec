@@ -11,6 +11,7 @@ use std::{
     rc::Rc,
 };
 
+pub(crate) mod dwarf;
 pub enum BinaryImage {
     Pe(Pe),
     Elf(ElfImage),
@@ -47,10 +48,15 @@ fn field(data: &[u8], off: u64, size: u64) -> Result<u64> {
 }
 
 impl ElfImage {
+    pub(crate) fn is_object(&self) -> bool {
+        self.bytes.get(16..18) == Some(&[1, 0])
+    }
+
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
-        if !bytes.starts_with(b"\x7fELF") || bytes.get(5) != Some(&1) || !matches!(field(&bytes, 16, 2)?, 2 | 3) {
-            return Err("需要小端 ELF ET_DYN/ET_EXEC".into());
+        if !bytes.starts_with(b"\x7fELF") || bytes.get(5) != Some(&1) || !matches!(field(&bytes, 16, 2)?, 1..=3) {
+            return Err("需要小端 ELF ET_REL/ET_DYN/ET_EXEC".into());
         }
+        let object = field(&bytes, 16, 2)? == 1;
         let (arch, w) = match (bytes[4], field(&bytes, 18, 2)?) {
             (1, 3) => (Architecture::X86, 4u64),
             (1, 40) => (Architecture::Arm, 4),
@@ -92,11 +98,32 @@ impl ElfImage {
             range(&bytes, seg.offset, seg.file)?;
             segments.push(seg);
         }
-        if segments.is_empty() {
-            return Err("没有 PT_LOAD".into());
-        }
         let sections =
             table(field(&bytes, 24 + 2 * w, w)?, field(&bytes, hdr + 4, 2)?, field(&bytes, hdr + 6, 2)?, if wide { 64 } else { 40 })?;
+        // 单节自包含对象没有 PT_LOAD，显式入口使用节内偏移（包括 0）。不猜链接布局。
+        let mut code_section = None;
+        if object {
+            if !segments.is_empty() {
+                return Err("ET_REL 不应包含 PT_LOAD".into());
+            }
+            for (i, s) in sections.iter().enumerate() {
+                let flags = field(s, 8, w)?;
+                let size = field(s, 8 + 3 * w, w)?;
+                if flags & 2 == 0 || size == 0 {
+                    continue;
+                }
+                if code_section.is_some() || flags & 4 == 0 || field(s, 4, 4)? != 1 || flags & 0x800 != 0 {
+                    return Err("需要先链接：ET_REL 只支持单个未压缩的可执行分配节".into());
+                }
+                let offset = field(s, 8 + 2 * w, w)?;
+                range(&bytes, offset, size)?;
+                code_section = Some(i as u64);
+                segments.push(Segment { va: 0, offset, file: size, mem: size, flags: 5 | ((flags as u32 & 1) << 1) });
+            }
+        }
+        if segments.is_empty() {
+            return Err("没有可映射的 ELF 代码段".into());
+        }
         let mut symbols = vec![];
         let mut relocations = vec![];
         let mut imports = BTreeMap::new();
@@ -113,6 +140,12 @@ impl ElfImage {
             }
             let records = table(offset, stride, size / stride, if matches!(kind, 2 | 11) { 8 + 2 * w } else { 2 * w })?;
             if matches!(kind, 4 | 9) {
+                if object {
+                    if size != 0 && Some(field(s, 12 + 4 * w, 4)?) == code_section {
+                        return Err("ET_REL 代码节含未应用重定位，请先链接".into());
+                    }
+                    continue;
+                }
                 for r in records {
                     let va = field(r, 0, w)?;
                     // 用重定位引用的符号表，不能假定 PLT 和动态符号表按相同顺序排列。
@@ -147,7 +180,8 @@ impl ElfImage {
             let names = range(&bytes, field(strings, 8 + 2 * w, w)?, field(strings, 8 + 3 * w, w)?)?;
             for r in records {
                 let info = if wide { 4 } else { 12 };
-                if field(r, info, 1)? & 15 != 2 || field(r, info + 2, 2)? == 0 {
+                let section = field(r, info + 2, 2)?;
+                if field(r, info, 1)? & 15 != 2 || section == 0 || object && Some(section) != code_section {
                     continue;
                 }
                 let text = names.get(field(r, 0, 4)? as usize..).ok_or("符号名称越界")?;

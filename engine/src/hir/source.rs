@@ -2,11 +2,18 @@
 use crate::{image::ElfImage, mir::*, pcode::Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+mod bindings;
+mod flow;
+mod object;
 mod regions;
 mod render;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Expr {
+    Fold(i64, Box<Expr>),
+    Contains(Box<Expr>, String),
+    Field(String),
+    Load(Box<Expr>, u32),
     Value(ValueId),
     Number(u128, u32),
     Stack(i64),
@@ -14,6 +21,12 @@ enum Expr {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Stmt {
+    // 仅在变量绑定完成后用于阅读投影，不对应机器调用。
+    InvokeLocal(String),
+    LeaveLocal,
+    Repeat(usize, Vec<Stmt>),
+    Clear(u128, u128),
+    Init(u64, String),
     Call { id: InstId, dst: Option<ValueId>, target: Expr, args: Vec<Expr> },
     Read(ValueId, Expr, u32),
     Write(Expr, Expr, u32),
@@ -22,6 +35,7 @@ enum Stmt {
     Switch(Expr, Vec<(Option<BitConst>, Vec<Stmt>)>),
     Loop(Vec<Stmt>),
     Break,
+    Continue,
     Goto(BlockId),
     Return(Expr),
     Residual(Expr),
@@ -29,6 +43,7 @@ enum Stmt {
 
 #[derive(Default)]
 struct Frame {
+    addresses: BTreeMap<i64, String>,
     slots: BTreeMap<i64, u32>,
     buffers: BTreeMap<i64, u64>,
     hidden: HashSet<InstId>,
@@ -37,6 +52,8 @@ struct Frame {
 }
 
 pub(crate) struct SourceView<'a> {
+    pub(crate) symbols: Option<&'a BTreeMap<u64, String>>,
+    pub(crate) types: Option<&'a crate::image::dwarf::ObjectTypes>,
     f: &'a MirFunction,
     elf: Option<&'a ElfImage>,
     imports: HashMap<InstId, &'a str>,
@@ -47,6 +64,10 @@ pub(crate) struct SourceView<'a> {
     widths: HashMap<ValueId, u32>,
     names: BTreeMap<ValueId, String>,
     signed: HashSet<ValueId>,
+    locals: BTreeMap<u64, usize>,
+    literals: BTreeMap<u64, String>,
+    initializers: HashMap<InstId, u64>,
+    fold: Option<Expr>,
 }
 fn contract(name: &str) -> Option<usize> {
     Some(match name {
@@ -60,6 +81,8 @@ fn contract(name: &str) -> Option<usize> {
 impl<'a> SourceView<'a> {
     pub(crate) fn new(f: &'a MirFunction, elf: Option<&'a ElfImage>) -> Self {
         let mut view = Self {
+            symbols: None,
+            types: None,
             f,
             elf,
             imports: HashMap::new(),
@@ -70,6 +93,10 @@ impl<'a> SourceView<'a> {
             widths: HashMap::new(),
             names: BTreeMap::new(),
             signed: HashSet::new(),
+            locals: BTreeMap::new(),
+            literals: BTreeMap::new(),
+            initializers: HashMap::new(),
+            fold: None,
         };
         for (i, ins) in f.insts.iter().enumerate() {
             if let Some(Inst { kind: InstKind::Effect { op: EffectOp::Call { indirect: false, .. }, args, .. }, .. }) = ins
@@ -118,6 +145,9 @@ impl<'a> SourceView<'a> {
     }
 
     fn arity(&self, id: InstId, args: &[ValueId]) -> usize {
+        if let Some(n) = self.f.constant_value(args[0]).and_then(BitConst::as_u128).and_then(|n| self.locals.get(&(n as u64))) {
+            return (*n).min(args.len() - 1);
+        }
         if let Some(n) = self.import(id).and_then(contract) {
             return n.min(args.len() - 1);
         }
@@ -234,6 +264,9 @@ impl<'a> SourceView<'a> {
     fn lower_block(&self, b: BlockId) -> Vec<Stmt> {
         let mut stmts = vec![];
         for &id in &self.f.blocks[b.0].body {
+            if let Some(a) = self.initializers.get(&id) {
+                stmts.push(Stmt::Init(*a, self.literals[a].clone()));
+            }
             if self.frame.hidden.contains(&id) {
                 continue;
             }
@@ -465,7 +498,9 @@ impl<'a> SourceView<'a> {
         }
         writeln!(log, "ResolveCallContracts: {} known imports", self.imports.values().filter(|name| contract(name).is_some()).count())?;
         writeln!(log, "RecoverTableRegions: {} guards, {} reachable blocks", self.guards.len(), reachable.len())?;
-        self.analyze_frame(&reachable);
+        if self.locals.is_empty() {
+            self.analyze_frame(&reachable);
+        }
         self.recover_variables(&reachable);
         writeln!(
             log,
@@ -477,7 +512,16 @@ impl<'a> SourceView<'a> {
         )?;
         let mut blocks: BTreeMap<_, _> = reachable.iter().map(|&b| (b, self.lower_block(b))).collect();
         self.structure(&mut blocks, log)?;
-        self.render(&blocks)
+        if !self.locals.is_empty() {
+            self.compact(&mut blocks, log)?;
+            if self.fold_searches(&mut blocks, log)? {
+                self.structure(&mut blocks, log)?;
+                self.combine_tests(&mut blocks);
+            }
+            self.outline_folds(&mut blocks, log)?;
+            self.reduce_flow(&mut blocks, log)?;
+        }
+        self.render(&mut blocks, log)
     }
 }
 

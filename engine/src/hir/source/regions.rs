@@ -5,6 +5,7 @@ impl Expr {
     pub(super) fn walk(&self, visit: &mut impl FnMut(ValueId)) {
         match self {
             Self::Value(v) => visit(*v),
+            Self::Load(a, _) | Self::Contains(a, _) | Self::Fold(_, a) => a.walk(visit),
             Self::Op(_, args, _) => {
                 for a in args {
                     a.walk(visit)
@@ -13,13 +14,14 @@ impl Expr {
             _ => {}
         }
     }
-    fn substitute(&mut self, vars: &[(ValueId, Expr)]) {
+    pub(super) fn substitute(&mut self, vars: &[(ValueId, Expr)]) {
         match self {
             Self::Value(v) => {
                 if let Some((_, src)) = vars.iter().find(|p| p.0 == *v) {
                     *self = src.clone()
                 }
             }
+            Self::Load(a, _) | Self::Contains(a, _) | Self::Fold(_, a) => a.substitute(vars),
             Self::Op(_, args, _) => {
                 for a in args {
                     a.substitute(vars)
@@ -28,7 +30,7 @@ impl Expr {
             _ => {}
         }
     }
-    fn invert(self) -> Self {
+    pub(super) fn invert(self) -> Self {
         if let Self::Op(PureOp::ICmp(pred), args, 1) = self {
             let mut args = args;
             let opposite = match pred {
@@ -65,7 +67,7 @@ pub(super) fn visit(body: &[Stmt], f: &mut impl FnMut(&Stmt)) {
                 visit(a, f);
                 visit(b, f);
             }
-            Loop(inner) => visit(inner, f),
+            Loop(inner) | Repeat(_, inner) => visit(inner, f),
             Switch(_, arms) => {
                 for (_, arm) in arms {
                     visit(arm, f)
@@ -102,14 +104,14 @@ impl Stmt {
 fn exits(body: &[Stmt]) -> bool {
     matches!(body.last(), Some(Return(_) | Residual(_) | Break))
 }
-fn rewrite(body: &mut Vec<Stmt>, f: &mut impl FnMut(&mut Vec<Stmt>)) {
+pub(super) fn rewrite(body: &mut Vec<Stmt>, f: &mut impl FnMut(&mut Vec<Stmt>)) {
     for stmt in body.iter_mut() {
         match stmt {
             If(_, a, b) => {
                 rewrite(a, f);
                 rewrite(b, f)
             }
-            Loop(inner) => rewrite(inner, f),
+            Loop(inner) | Repeat(_, inner) => rewrite(inner, f),
             Switch(_, arms) => {
                 for (_, arm) in arms {
                     rewrite(arm, f)
@@ -222,6 +224,15 @@ impl SourceView<'_> {
     fn simplify_region(&mut self, body: &mut Vec<Stmt>) -> bool {
         let Some(If(_, _, _)) = body.last() else { return false };
         let If(mut test, mut a, mut b) = body.pop().unwrap() else { unreachable!() };
+        // 两棵测试子树必须连同边上的并行复制都一致才能合并。
+        if !self.locals.is_empty()
+            && let ([If(l, x, y)], [If(r, u, v)]) = (a.as_slice(), b.as_slice())
+            && x == u
+            && y == v
+        {
+            body.push(If(Expr::Op(PureOp::Select, vec![test, l.clone(), r.clone()], 1), x.clone(), y.clone()));
+            return true;
+        }
         let join = match (a.last(), b.last()) {
             (Some(Goto(l)), Some(Goto(r))) if l == r => {
                 b.pop();
@@ -256,6 +267,24 @@ impl SourceView<'_> {
             let mut changed = false;
             for (&head, body) in blocks.iter_mut() {
                 rewrite(body, &mut |v| changed |= self.simplify_region(v));
+                // 自环可能位于嵌套判断中。每条出边先做原本的 Phi 复制再 break。
+                if !self.locals.is_empty()
+                    && let Some(exit) = loop_exit(body, head)
+                {
+                    let mut inner = std::mem::take(body);
+                    rewrite(&mut inner, &mut |arm| {
+                        if let Some(Goto(to)) = arm.last() {
+                            if *to == head {
+                                arm.pop();
+                            } else if *to == exit {
+                                arm.pop();
+                                arm.push(Break);
+                            }
+                        }
+                    });
+                    body.extend([Loop(inner), Goto(exit)]);
+                    changed = true;
+                }
                 // 提前返回可能已将尾测循环变成 if (stop) return; goto head。
                 if matches!(body.last(),Some(Goto(t)) if *t==head) {
                     body.pop();
@@ -328,4 +357,26 @@ impl SourceView<'_> {
         writeln!(log, "StructureRegions: {before} blocks -> {} regions", blocks.len())?;
         Ok(())
     }
+}
+
+fn loop_exit(body: &[Stmt], head: BlockId) -> Option<BlockId> {
+    let mut targets = BTreeSet::new();
+    fn leaves(body: &[Stmt], targets: &mut BTreeSet<BlockId>) -> bool {
+        let Some((last, prefix)) = body.split_last() else { return false };
+        if prefix.iter().any(|s| matches!(s, If(..) | Goto(_) | Switch(..) | Loop(_) | Return(_) | Break | Residual(_))) {
+            return false;
+        }
+        match last {
+            Goto(b) => {
+                targets.insert(*b);
+                true
+            }
+            If(_, a, b) => leaves(a, targets) && leaves(b, targets),
+            _ => false,
+        }
+    }
+    if !leaves(body, &mut targets) || targets.len() != 2 || !targets.remove(&head) {
+        return None;
+    }
+    targets.first().copied()
 }

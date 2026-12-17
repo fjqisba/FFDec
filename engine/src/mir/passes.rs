@@ -281,15 +281,34 @@ impl MirFunction {
         let width = self.bits(x);
         match op {
             Copy => return Ok(Some(x)),
-            Sub if self.constant_value(args[1]).is_some_and(BitConst::is_zero) => return Ok(Some(x)),
-            // P-code 使用字节布尔值。还原分支直接消费的 b1，保留普通字节的非零测试。
-            ICmp(Predicate::Ne)
-                if self.constant_value(args[1]).is_some_and(BitConst::is_zero)
+            // 状态写的两臂为不同的常量时，直接恢复原始谓词。
+            ICmp(pred @ (Predicate::Eq | Predicate::Ne)) => {
+                for (test, reference) in [(x, args[1]), (args[1], x)] {
+                    if let Some((Select, a)) = self.pure(test)
+                        && let (Some(k), Some(left), Some(right)) =
+                            (self.constant_value(reference), self.constant_value(a[1]), self.constant_value(a[2]))
+                        && left != right
+                        && (k == left || k == right)
+                    {
+                        let cond = a[0];
+                        return Ok(Some(if (k == left) == (*pred == Predicate::Eq) { cond } else { self.emit(b, Not, vec![cond])? }));
+                    }
+                    if self.constant_value(reference).is_some_and(BitConst::is_zero)
+                        && let Some((Sub, a)) = self.pure(test)
+                    {
+                        return Ok(Some(self.emit(b, op.clone(), a.to_vec())?));
+                    }
+                }
+                if *pred == Predicate::Ne
+                    && self.constant_value(args[1]).is_some_and(BitConst::is_zero)
                     && let Some((ZExt(_), source)) = self.pure(x)
-                    && self.bits(source[0]) == 1 =>
-            {
-                return Ok(Some(source[0]));
+                    && self.bits(source[0]) == 1
+                {
+                    return Ok(Some(source[0]));
+                }
             }
+            Shl | LShr | AShr if self.constant_value(args[1]).is_some_and(BitConst::is_zero) => return Ok(Some(x)),
+            Sub if self.constant_value(args[1]).is_some_and(BitConst::is_zero) => return Ok(Some(x)),
             ZExt(n) | SExt(n) if *n == width => return Ok(Some(x)),
             Not | Neg => {
                 if let Some((inner, a)) = self.pure(x) {
@@ -381,6 +400,23 @@ impl MirFunction {
         }
         if args.len() == 2 {
             let y = args[1];
+            // A64 位域移位常被提升成 rotate + mask。保留已有的 SSA 左移值，
+            // 即使它同时被其他地方引用也能消去旋转，而不重复计算。
+            if *op==And {
+                let constant=|v|self.constant_value(v).and_then(BitConst::as_u128);
+                for (rot,mask) in [(x,y),(y,x)] {
+                    let Some((Or,pair))=self.pure(rot) else{continue};
+                    for (l,r) in [(pair[0],pair[1]),(pair[1],pair[0])] {
+                        if let (Some((Shl,left)),Some((LShr,right)))=(self.pure(l),self.pure(r))
+                            && left[0]==right[0]
+                            && let (Some(lo),Some(hi))=(constant(left[1]),constant(right[1]))
+                            && lo<width as u128 && lo.checked_add(hi)==Some(width as u128)
+                            && self.constant_value(mask).is_some_and(|v|*v==BitConst::zero(width).not().shl(lo as u32)){
+                            return Ok(Some(l))
+                        }
+                    }
+                }
+            }
             if *op == Or
                 && let Some((a, c)) = self.xor_products(x, y)
             {
