@@ -452,6 +452,25 @@ impl NativeFunction {
                 term = ctx.instruction(ins, &blocks).map_err(|e| format!("原生 Lift {:#x} {}: {e}", ins.pc, ins.text))?;
             }
             let b = ctx.block;
+            // 未能静态确认的 BR 继续沿 residual 退出；候选目标按实际读取的 PC 匹配。
+            if let Some(Terminator::ResidualExit { selector, state }) = term
+                && block.code.last().unwrap().ops.last().is_some_and(|op| op.opcode == Opcode::BranchInd)
+                && !block.successors.is_empty()
+            {
+                let mut cases = Vec::new();
+                for &target in &block.successors {
+                    let e = ctx.f.edge(b, blocks[&target]);
+                    cases.push((BitConst::new(ctx.f.bits(selector), target as u128), e));
+                }
+                let pc = block.code.last().unwrap().pc;
+                let residual = ctx.micro_block(pc, 0);
+                ctx.micro.remove(&residual);
+                let default = ctx.f.edge(b, residual);
+                let actual = ctx.f.phi(residual, ctx.f.values[selector.0].ty.clone());
+                ctx.f.set_phi(actual, vec![(default, selector)]);
+                ctx.f.blocks[residual.0].terminator = Some(Terminator::ResidualExit { selector: actual, state: ctx.states[residual.0] });
+                term = Some(Terminator::Switch { index: selector, cases, default, state });
+            }
             ctx.f.blocks[b.0].terminator = Some(term.unwrap_or_else(|| Terminator::Jump {
                 edge: ctx.destination(&blocks, block.code.last().unwrap().next),
                 state: ctx.states[b.0],

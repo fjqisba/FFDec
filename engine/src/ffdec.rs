@@ -71,7 +71,7 @@ impl FFDec {
         fs::create_dir_all(&dir).expect("创建输出目录失败");
         log::info!("保护类型：{:?}，输出：{}", params.protect, dir.display());
         // 当前两个默认样本的整数返回值均为 32 位，独立于机器地址宽度。
-        let (ir, summary) = match params.protect {
+        let (ir, mut summary) = match params.protect {
             Protect::OLLVM => {
                 let code = NativeFunction::decode_with(&image, entry, end, &disassembler, lifter).expect("原生 CFG 解码失败");
                 let start = code.entry;
@@ -101,20 +101,38 @@ impl FFDec {
         log::info!("{summary}");
         fs::write(dir.join("function.raw.mir"), ir.text()).unwrap();
         let ir = if params.protect == Protect::OLLVM {
-            let (plan, dispatch) = ir.analyze_dispatch().expect("分派分析失败");
+            // 先按入边特化 CFF，再恢复表驱动分支。通用优化会消去 Phi，必须放在重建之后。
+            let (plan, mut dispatch) = ir.analyze_dispatch().expect("分派分析失败");
+            let mut recovered = ir.apply_dispatch(plan).expect("重建控制流失败");
+            write!(summary, "\nlift-ssa: blocks={} edges={}", ir.blocks.len(), ir.edges.len()).unwrap();
+            write!(summary, "\nrecover-dispatch: blocks={} edges={}", recovered.blocks.len(), recovered.edges.len()).unwrap();
+            if let Some(BinaryImage::Elf(elf)) = self.image.as_deref() {
+                let n = recovered.guard_tables(elf, &mut dispatch).expect("间接分派恢复失败");
+                write!(summary, "\nguard-tables: branches={n} blocks={} edges={}", recovered.blocks.len(), recovered.edges.len()).unwrap();
+            }
+            fs::write(dir.join("function.recovered.mir"), recovered.text()).unwrap();
             fs::write(dir.join("dispatch.md"), dispatch).unwrap();
-            ir.apply_dispatch(plan).expect("重建控制流失败")
+            recovered
         } else {
             ir
         };
-        Self::export(ir, &dir, params.protect, &summary).expect("MIR 优化或输出失败");
+        self.export(ir, &dir, params.protect, &summary).expect("MIR 优化或输出失败");
     }
 
-    fn export(mut f: MirFunction, dir: &Path, protect: Protect, summary: &str) -> Result<()> {
+    fn export(&self, mut f: MirFunction, dir: &Path, protect: Protect, summary: &str) -> Result<()> {
         let report = f.optimize()?;
+        let elf = match self.image.as_deref() {
+            Some(BinaryImage::Elf(image)) => Some(image),
+            _ => None,
+        };
+        let source = crate::hir::source::SourceView::new(&f, elf);
         let mut coverage = String::new();
-        for inst in f.insts.iter().flatten() {
+        for (i, inst) in f.insts.iter().enumerate() {
+            let Some(inst) = inst else { continue };
             if let InstKind::Effect { op: EffectOp::Call { indirect, .. }, args, .. } = &inst.kind {
+                if source.import(crate::mir::InstId(i)).is_some() {
+                    continue;
+                }
                 let target = f.constant_value(args[0]).map(|value| value.hex()).unwrap_or_else(|| format!("%{}", args[0].0));
                 writeln!(
                     coverage,
@@ -131,7 +149,14 @@ impl FFDec {
             f.blocks.iter().filter(|b| matches!(b.terminator, Some(Terminator::Branch { .. }))).count()
         );
         log::info!("{outcome}");
-        fs::write(dir.join("passes.txt"), format!("{summary}\n{outcome}\n{report:#?}\n"))?;
+        let mut stages = format!(
+            "{summary}\n{}\n{outcome}\ninsts={} -> {} rewrites={} mba_proofs={}\n",
+            report.stages.join("\n"),
+            report.before,
+            report.after,
+            report.rewrites,
+            report.mba_proofs
+        );
         fs::write(dir.join("function.mir"), f.text())?;
         if protect == Protect::OLLVM {
             native::write_graph(dir, "native.recovered", &f.native_dot())?;
@@ -140,11 +165,13 @@ impl FFDec {
         match hir.to_c() {
             Ok(text) => fs::write(dir.join("function.c"), text)?,
             Err(reason) => {
-                fs::write(dir.join("function.pseudo.c"), hir.pseudocode()?)?;
+                fs::write(dir.join("function.diagnostic.c"), hir.pseudocode()?)?;
                 fs::write(dir.join("incomplete.txt"), format!("{reason}\n{coverage}"))?;
                 log::warn!("{reason}");
             }
         }
+        fs::write(dir.join("function.pseudo.c"), source.decompile(&mut stages)?)?;
+        fs::write(dir.join("passes.txt"), stages)?;
         Ok(())
     }
 }

@@ -499,7 +499,7 @@ impl MirFunction {
     }
 
     // 只合并无条件、目标没有其他前驱的串联块。先改写内部 Phi，再一次性重映射边。
-    fn fuse_chains(&mut self) -> Result<()> {
+    pub(super) fn fuse_chains(&mut self) -> Result<()> {
         let n = self.blocks.len();
         let mut internal = vec![None; n];
         let mut indegree = vec![0; n];

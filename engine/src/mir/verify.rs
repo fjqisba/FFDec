@@ -2,6 +2,32 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 
 impl MirFunction {
+    pub(super) fn dominators(&self, incoming: &[Vec<EdgeId>]) -> Vec<HashSet<BlockId>> {
+        let reachable: HashSet<_> = (0..self.blocks.len()).map(BlockId).collect();
+        let mut dom = vec![reachable.clone(); self.blocks.len()];
+        dom[self.entry.0] = HashSet::from([self.entry]);
+        loop {
+            let mut changed = false;
+            for i in 0..self.blocks.len() {
+                if i == self.entry.0 {
+                    continue;
+                }
+                let mut d = reachable.clone();
+                for e in &incoming[i] {
+                    d.retain(|b| dom[self.edges[e.0].from.0].contains(b));
+                }
+                d.insert(BlockId(i));
+                if d != dom[i] {
+                    dom[i] = d;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        dom
+    }
     pub fn verify(&self) -> Result<()> {
         let fail = |s: &str| -> Result<()> { Err(format!("MIR 校验失败：{s}").into()) };
         if self.entry.0 >= self.blocks.len() || self.return_bits == 0 {
@@ -83,28 +109,7 @@ impl MirFunction {
         if reachable.len() != self.blocks.len() {
             return fail("存在未清理的不可达块");
         }
-        let mut dom = vec![reachable.clone(); self.blocks.len()];
-        dom[self.entry.0] = HashSet::from([self.entry]);
-        loop {
-            let mut changed = false;
-            for i in 0..self.blocks.len() {
-                if i == self.entry.0 {
-                    continue;
-                }
-                let mut d = reachable.clone();
-                for e in &incoming[i] {
-                    d.retain(|b| dom[self.edges[e.0].from.0].contains(b));
-                }
-                d.insert(BlockId(i));
-                if d != dom[i] {
-                    dom[i] = d;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let dom = self.dominators(&incoming);
         let available = |v: ValueId, b: BlockId, pos: usize| -> Result<()> {
             let value = self.values.get(v.0).ok_or("MIR use 越界")?;
             if let ValueDef::Parameter(i) = value.def

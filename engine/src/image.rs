@@ -4,7 +4,12 @@ use crate::{
     pcode::{PcodeLifter, Result},
     pe::Pe,
 };
-use std::{collections::BTreeSet, ops::Range, path::Path, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    path::Path,
+    rc::Rc,
+};
 
 pub enum BinaryImage {
     Pe(Pe),
@@ -25,7 +30,9 @@ pub struct ElfImage {
     entry: u64,
     segments: Vec<Segment>,
     symbols: Vec<(String, u64, u64)>,
-    relocations: Vec<(u64, u64)>,
+    // [起点, 末尾) 和可选的 RELATIVE 初值。初值只用于提出候选，不能参与只读折叠。
+    relocations: Vec<(u64, u64, Option<u64>)>,
+    imports: BTreeMap<u64, String>,
     dynamic: bool,
 }
 
@@ -92,6 +99,7 @@ impl ElfImage {
             table(field(&bytes, 24 + 2 * w, w)?, field(&bytes, hdr + 4, 2)?, field(&bytes, hdr + 6, 2)?, if wide { 64 } else { 40 })?;
         let mut symbols = vec![];
         let mut relocations = vec![];
+        let mut imports = BTreeMap::new();
         for s in &sections {
             let kind = field(s, 4, 4)?;
             if !matches!(kind, 2 | 11 | 4 | 9) {
@@ -107,7 +115,30 @@ impl ElfImage {
             if matches!(kind, 4 | 9) {
                 for r in records {
                     let va = field(r, 0, w)?;
-                    relocations.push((va, va.saturating_add(w)));
+                    // 用重定位引用的符号表，不能假定 PLT 和动态符号表按相同顺序排列。
+                    if arch == Architecture::Arm64 && kind == 4 && field(s, 8, w)? & 2 != 0 && field(r, w, 4)? == 1026 {
+                        let syms = sections.get(field(s, 40, 4)? as usize).ok_or("JUMP_SLOT 符号表越界")?;
+                        let stride = field(syms, 56, w)?;
+                        let i = field(r, 12, 4)?;
+                        if stride < 24 || i >= field(syms, 32, w)? / stride {
+                            return Err("JUMP_SLOT 符号索引越界".into());
+                        }
+                        let data = range(&bytes, field(syms, 24, w)?, field(syms, 32, w)?)?;
+                        let names = sections.get(field(syms, 40, 4)? as usize).ok_or("动态字符串表越界")?;
+                        let names = range(&bytes, field(names, 24, w)?, field(names, 32, w)?)?;
+                        let name = names.get(field(data, i * stride, 4)? as usize..).ok_or("导入名称越界")?;
+                        let end = name.iter().position(|&c| c == 0).ok_or("导入名称未终止")?;
+                        if field(data, i * stride + 6, 2)? == 0 {
+                            imports.insert(va, std::str::from_utf8(&name[..end])?.to_owned());
+                        }
+                    }
+                    // SHT_RELA + SHF_ALLOC，r_info 同时检查符号索引为 0 和 R_AARCH64_RELATIVE。
+                    let target = if arch == Architecture::Arm64 && kind == 4 && field(s, 8, w)? & 2 != 0 && field(r, w, w)? == 1027 {
+                        Some(field(r, 2 * w, w)?)
+                    } else {
+                        None
+                    };
+                    relocations.push((va, va.saturating_add(w), target));
                 }
                 continue;
             }
@@ -124,7 +155,108 @@ impl ElfImage {
                 symbols.push((name.to_string(), field(r, w, w)?, field(r, 2 * w, w)?));
             }
         }
-        Ok(Self { bytes, arch, entry, segments, symbols, relocations, dynamic })
+        relocations.sort_unstable_by_key(|r| r.0);
+        Ok(Self { bytes, arch, entry, segments, symbols, relocations, imports, dynamic })
+    }
+
+    pub(crate) fn plt_name(&self, pc: u64) -> Option<&str> {
+        if self.arch != Architecture::Arm64 {
+            return None;
+        }
+        // AArch64 标准 PLT: [BTI c;] ADRP x16; LDR x17,[x16,#imm]; ADD x16; BR x17。
+        let pc = if field(self.file_data(pc, 4)?, 0, 4).ok()? == 0xd503245f { pc.checked_add(4)? } else { pc };
+        let stub = self.file_data(pc, 16)?;
+        let adrp = field(stub, 0, 4).ok()?;
+        let ldr = field(stub, 4, 4).ok()?;
+        let add = field(stub, 8, 4).ok()?;
+        if adrp & 0x9f00001f != 0x90000010
+            || ldr & 0xffc003ff != 0xf9400211
+            || add & 0xffc003ff != 0x91000210
+            || field(stub, 12, 4).ok()? != 0xd61f0220
+        {
+            return None;
+        }
+        let delta = (((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
+        let page = (pc & !4095).checked_add_signed(((delta << 43) as i64) >> 31)?;
+        let low = ((ldr >> 10) & 0xfff) * 8;
+        if (add >> 10) & 0xfff != low {
+            return None;
+        }
+        let slot = page.checked_add(low)?;
+        let i = self.relocations.partition_point(|r| r.0 < slot);
+        if self.relocations.get(i + 1).is_some_and(|r| r.0 == slot) {
+            return None;
+        }
+        self.imports.get(&slot).map(String::as_str)
+    }
+
+    // GNU EH header v1，datarel/sdata4 表，zR CIE 的 pcrel/sdata4 FDE。
+    // 双重核对起点；只取 FDE 的实际长度，不用下一函数的起点猜测。
+    fn unwind_size(&self, start: u64) -> Option<u64> {
+        if self.arch != Architecture::Arm64 {
+            return None;
+        }
+        let stride = field(&self.bytes, 54, 2).ok()?;
+        let count = field(&self.bytes, 56, 2).ok()?;
+        let headers = range(&self.bytes, field(&self.bytes, 32, 8).ok()?, stride * count).ok()?;
+        let ph = headers.chunks_exact(stride.max(1) as usize).find(|p| field(p, 0, 4).ok() == Some(0x6474e550))?;
+        let (base, off, len) = (field(ph, 16, 8).ok()?, field(ph, 8, 8).ok()?, field(ph, 32, 8).ok()?);
+        let hdr = range(&self.bytes, off, len).ok()?;
+        if hdr.get(..4)? != [1, 0x1b, 3, 0x3b] {
+            return None;
+        }
+        let count = field(hdr, 8, 4).ok()?;
+        let rows = range(hdr, 12, count.checked_mul(8)?).ok()?;
+        let signed = |data: &[u8], i| field(data, i, 4).ok().map(|x| x as i32 as i64);
+        let mut matches = rows.chunks_exact(8).filter(|r| signed(r, 0).and_then(|d| base.checked_add_signed(d)) == Some(start));
+        let row = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let va = base.checked_add_signed(signed(row, 4)?)?;
+        let fde = self.file_data(va, 16)?;
+        let size = field(fde, 0, 4).ok()?;
+        if size < 12 || size == u32::MAX as u64 {
+            return None;
+        }
+        self.file_data(va, size + 4)?;
+        let cie_va = va.checked_add(4)?.checked_sub(field(fde, 4, 4).ok()?)?;
+        let cie = self.file_data(cie_va, 17)?;
+        if field(cie, 0, 4).ok()? < 13
+            || cie.get(4..12)? != b"\0\0\0\0\x01zR\0"
+            || cie[12..15].iter().any(|b| b & 128 != 0)
+            || cie[15..17] != [1, 0x1b]
+        {
+            return None;
+        }
+        if va.checked_add(8)?.checked_add_signed(signed(fde, 8)?)? != start {
+            return None;
+        }
+        let len = signed(fde, 12)?;
+        if len <= 0 {
+            return None;
+        }
+        self.file_data(start, len as u64)?;
+        Some(len as u64)
+    }
+    fn file_data(&self, va: u64, len: u64) -> Option<&[u8]> {
+        let s = self.segment(va, len).ok()?;
+        let delta = va - s.va;
+        if delta + len > s.file {
+            return None;
+        }
+        range(&self.bytes, s.offset + delta, len).ok()
+    }
+    pub(crate) fn relative_target(&self, slot: u64) -> Option<u64> {
+        if slot % 8 != 0 || self.segment(slot, 8).ok()?.flags & 4 == 0 {
+            return None;
+        }
+        let i = self.relocations.partition_point(|r| r.0 < slot);
+        let &(start, end, target) = self.relocations.get(i)?;
+        if start != slot || i > 0 && self.relocations[i - 1].1 > slot || self.relocations.get(i + 1).is_some_and(|r| r.0 < end) {
+            return None;
+        }
+        target
     }
     fn segment(&self, va: u64, len: u64) -> Result<&Segment> {
         let end = va.checked_add(len).ok_or("VA 越界")?;
@@ -156,7 +288,7 @@ impl ElfImage {
         if self.dynamic
             || s.flags & 6 != 4
             || va - s.va + len as u64 > s.file
-            || self.relocations.iter().any(|&(a, b)| va < b && a < va + len as u64)
+            || self.relocations.iter().any(|&(a, b, _)| va < b && a < va + len as u64)
         {
             return Ok(None);
         }
@@ -284,7 +416,11 @@ impl BinaryImage {
         if sizes.len() > 1 {
             return Err("函数符号大小冲突".into());
         }
-        let end = sizes.first().map(|s| pc.checked_add(*s).ok_or("函数末尾溢出")).transpose()?;
+        let size = sizes.first().copied().or_else(|| match self {
+            Self::Elf(e) => e.unwind_size(pc),
+            _ => None,
+        });
+        let end = size.map(|s| pc.checked_add(s).ok_or("函数末尾溢出")).transpose()?;
         Ok((start, end))
     }
     pub fn code(&self, va: u64) -> Result<&[u8]> {

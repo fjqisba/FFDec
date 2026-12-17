@@ -1,5 +1,6 @@
 //! 面向展示的语句层；按边调度并行复制，保留定宽表达式。
 mod variables;
+pub(crate) mod source;
 use crate::{
     mir::{BitConst, BlockId, EdgeId, InstKind, MirFunction, Predicate, PureOp, Terminator, Type, ValueDef, ValueId},
     pcode::Result,
@@ -398,7 +399,7 @@ impl HirFunction {
                     Statement::Effect { pc, text, call } if diagnostic || !call => {
                         writeln!(out, "{pad}{text};  /* {pc:#x} */").unwrap()
                     }
-                    Statement::Effect { pc, .. } => return Err(format!("Incomplete: {pc:#x} 缺少调用契约，只输出诊断伪代码").into()),
+                    Statement::Effect { pc, .. } => return Err(format!("Incomplete: {pc:#x} 的机器调用尚不能输出为可直接编译的 C").into()),
                     Statement::Unresolved(e) if diagnostic => writeln!(out, "{pad}residual_exit({e});").unwrap(),
                     Statement::Label(n) => {
                         // C11 中标签不能直接修饰变量声明。

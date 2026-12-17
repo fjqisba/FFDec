@@ -185,3 +185,41 @@ fn unresolved_indirect_branch_is_not_a_return() {
     assert!(hir.to_c().is_err());
     assert!(hir.pseudocode().unwrap().contains("residual_exit"));
 }
+
+#[test]
+fn known_bits_remove_only_the_impossible_phi_edge() {
+    let mut f = MirFunction::new("bounded".into(), 32);
+    let start = f.block(vec![]);
+    let join = f.block(vec![]);
+    let state = f.parameter("state".into(), Type::State);
+    let x = f.parameter("x".into(), Type::Bits(32));
+    let mask = f.constant(BitConst::new(32, 0xff));
+    let limit = f.constant(BitConst::new(32, 0x100));
+    let low = f.emit(start, PureOp::And, vec![x, mask]).unwrap();
+    let condition = f.emit(start, PureOp::ICmp(Predicate::Ult), vec![low, limit]).unwrap();
+    let yes = f.edge(start, join);
+    let no = f.edge(start, join);
+    f.blocks[start.0].terminator = Some(Terminator::Branch { condition, yes, no, state });
+    let last = f.phi(join, Type::State);
+    f.set_phi(last, vec![(yes, state), (no, state)]);
+    let value = f.phi(join, Type::Bits(32));
+    f.set_phi(value, vec![(no, limit), (yes, low)]);
+    f.blocks[join.0].terminator = Some(Terminator::Return { value, state: last });
+    f.optimize().unwrap();
+    assert_eq!(f.blocks.len(), 1);
+    for input in [0, 0xffff_ffff, 0x100, 0x8000_0001] {
+        assert_eq!(f.evaluate(&[BitConst::new(32, input)]).unwrap().as_u128(), Some(input & 255));
+    }
+}
+
+#[test]
+fn signed_compare_recovers_overflow_at_minimum() {
+    // cmp w0, #1; b.lt negative; mov w0,#7; ret; negative: mov w0,#3; ret
+    let img = BinaryImage::Elf(ElfImage::parse(image(&[0x7100041f, 0x5400006b, 0x528000e0, 0xd65f03c0, 0x52800060, 0xd65f03c0])).unwrap());
+    let mut f = NativeFunction::decode(&img, 0x2100, None).unwrap().lift_mir(32).unwrap();
+    f.optimize().unwrap();
+    assert!(f.insts.iter().flatten().any(|ins| matches!(ins.kind, InstKind::Pure { op: PureOp::ICmp(Predicate::Slt), .. })));
+    for (x, want) in [(0, 3), (1, 7), (0x7fff_ffff, 7), (0x8000_0000, 3), (0xffff_ffff, 3)] {
+        assert_eq!(f.evaluate(&[BitConst::new(64, x)]).unwrap().as_u128(), Some(want));
+    }
+}

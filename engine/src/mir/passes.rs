@@ -15,68 +15,136 @@ pub struct PassReport {
     pub after: usize,
     pub rewrites: usize,
     pub mba_proofs: usize,
+    pub stages: Vec<String>,
 }
+
+// 顺序是契约：保留整值证据，然后做规范化；常量删边后重新计算支配关系。
+#[derive(Debug, Clone, Copy)]
+enum FunctionPass {
+    WholePhi,
+    RecoverCompare,
+    InstCombine,
+    KnownBits,
+    Sccp,
+    SimplifyCfg,
+    Gvn,
+    Dce,
+    Mba,
+}
+
 impl MirFunction {
     pub fn optimize(&mut self) -> Result<PassReport> {
+        use FunctionPass::*;
         self.verify()?;
         let before = self.insts.iter().flatten().count();
-        let mut rewrites = 0;
-        loop {
-            // 先于低位算术下推，避免丢失同一整值的切片证据。
-            let merged = self.recover_whole_phis();
-            rewrites += merged;
-            if merged > 0 {
-                self.cleanup()?;
-            }
-            let mut changed = merged != 0;
-            for b in 0..self.blocks.len() {
-                let ids: Vec<_> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
-                let mut common = HashMap::new();
-                for id in ids {
-                    let Some(inst) = self.insts[id.0].clone() else {
-                        continue;
-                    };
-                    let v = inst.results[0];
-                    let replacement = match &inst.kind {
-                        InstKind::Phi { incoming } if self.values[v.0].ty != Type::State => {
-                            let other: HashSet<_> = incoming.iter().map(|(_, x)| *x).filter(|x| *x != v).collect();
-                            if other.len() == 1 { other.into_iter().next() } else { None }
-                        }
-                        InstKind::Pure { op, args } => {
-                            let mut args = args.clone();
-                            if matches!(op, PureOp::Add | PureOp::Mul | PureOp::And | PureOp::Or | PureOp::Xor) {
-                                args.sort();
-                            }
-                            let key = (op.clone(), args.clone());
-                            if let Some(old) = common.get(&key) {
-                                Some(*old)
-                            } else {
-                                common.insert(key, v);
-                                self.simplify(BlockId(b), op, &args)?
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(new) = replacement
-                        && new != v
-                    {
-                        for value in common.values_mut() {
-                            if *value == v {
-                                *value = new;
-                            }
-                        }
-                        self.replace_uses(v, new);
-                        self.insts[id.0] = None;
-                        rewrites += 1;
-                        changed = true;
-                    }
-                }
-            }
-            self.cleanup()?;
-            if !changed {
-                break;
+        let mut report = PassReport { before, after: before, rewrites: 0, mba_proofs: 0, stages: vec![] };
+        let mut dirty = true;
+        while dirty {
+            dirty = false;
+            for pass in [WholePhi, RecoverCompare, InstCombine, KnownBits, Sccp, SimplifyCfg, Gvn, Dce] {
+                dirty |= self.run_pass(pass, &mut report)?;
             }
         }
+        self.run_pass(Mba, &mut report)?;
+        self.run_pass(Dce, &mut report)?;
+        self.verify()?;
+        Ok(report)
+    }
+
+    fn run_pass(&mut self, pass: FunctionPass, report: &mut PassReport) -> Result<bool> {
+        use FunctionPass::*;
+        let (blocks, edges) = (self.blocks.len(), self.edges.len());
+        let count = match pass {
+            WholePhi => self.recover_whole_phis(),
+            RecoverCompare => self.recover_compare(),
+            InstCombine => self.combine()?,
+            KnownBits => self.known_bits()?,
+            Sccp => self.sparse_constants()?,
+            SimplifyCfg => {
+                self.fuse_chains()?;
+                blocks - self.blocks.len()
+            }
+            Gvn => self.global_values(),
+            Dce => {
+                self.cleanup()?;
+                report.after.saturating_sub(self.insts.iter().flatten().count())
+            }
+            Mba => self.simplify_returns()?,
+        };
+        // 值替换后要同步清除悬空定义并恢复拓扑顺序，不能留到下一轮再校验。
+        if count > 0 && !matches!(pass, Dce) {
+            self.cleanup()?;
+        }
+        if count > 0 {
+            self.verify()?;
+        }
+        let after = self.insts.iter().flatten().count();
+        let removed = report.after.saturating_sub(after);
+        report.stages.push(format!(
+            "{pass:?}: rewrites={count} insts={}->{} blocks={blocks}->{} edges={edges}->{}",
+            report.after,
+            after,
+            self.blocks.len(),
+            self.edges.len()
+        ));
+        if matches!(pass, Mba) {
+            report.mba_proofs += count;
+        } else {
+            report.rewrites += count;
+        }
+        report.after = after;
+        Ok(count != 0 || removed != 0)
+    }
+
+    fn combine(&mut self) -> Result<usize> {
+        let mut rewrites = 0;
+        for b in 0..self.blocks.len() {
+            let ids: Vec<_> = self.blocks[b].phis.iter().chain(&self.blocks[b].body).copied().collect();
+            let mut common = HashMap::new();
+            for id in ids {
+                let Some(inst) = self.insts[id.0].clone() else {
+                    continue;
+                };
+                let v = inst.results[0];
+                let replacement = match &inst.kind {
+                    InstKind::Phi { incoming } if self.values[v.0].ty != Type::State => {
+                        let other: HashSet<_> = incoming.iter().map(|(_, x)| *x).filter(|x| *x != v).collect();
+                        if other.len() == 1 { other.into_iter().next() } else { None }
+                    }
+                    InstKind::Pure { op, args } => {
+                        let mut args = args.clone();
+                        if matches!(op, PureOp::Add | PureOp::Mul | PureOp::And | PureOp::Or | PureOp::Xor) {
+                            args.sort();
+                        }
+                        let key = (op.clone(), args.clone());
+                        if let Some(old) = common.get(&key) {
+                            Some(*old)
+                        } else {
+                            common.insert(key, v);
+                            self.simplify(BlockId(b), op, &args)?
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(new) = replacement
+                    && new != v
+                {
+                    for value in common.values_mut() {
+                        if *value == v {
+                            *value = new;
+                        }
+                    }
+                    self.replace_uses(v, new);
+                    self.insts[id.0] = None;
+                    rewrites += 1;
+                }
+            }
+        }
+
+        Ok(rewrites)
+    }
+
+    fn simplify_returns(&mut self) -> Result<usize> {
         let mut mba_proofs = 0;
         for b in 0..self.blocks.len() {
             let Some(Terminator::Return { value, .. }) = self.blocks[b].terminator.clone() else {
@@ -95,9 +163,7 @@ impl MirFunction {
                 }
             }
         }
-        self.cleanup()?;
-        self.verify()?;
-        Ok(PassReport { before, after: self.insts.iter().flatten().count(), rewrites, mba_proofs })
+        Ok(mba_proofs)
     }
     // 只从实际的全宽使用出发。按边配对，不能按 Phi 参数排列顺序拼接。
     fn recover_whole_phis(&mut self) -> usize {
@@ -197,7 +263,7 @@ impl MirFunction {
         changes
     }
 
-    fn pure(&self, v: ValueId) -> Option<(&PureOp, &[ValueId])> {
+    pub(crate) fn pure(&self, v: ValueId) -> Option<(&PureOp, &[ValueId])> {
         let ValueDef::Instruction { inst, .. } = self.values[v.0].def else {
             return None;
         };
@@ -243,12 +309,15 @@ impl MirFunction {
                 }
                 // ARM64 的 NOR 链：~(~(a | b) | ~(~a | ~b)) = a ^ b。
                 // 两个输入必须分别互补，不能仅根据操作序列替换。
-                if *op == Not && let Some((Or, pair)) = self.pure(x) {
+                if *op == Not
+                    && let Some((Or, pair)) = self.pure(x)
+                {
                     for (plain, inverted) in [(pair[0], pair[1]), (pair[1], pair[0])] {
                         if let (Some((Not, p)), Some((Not, q))) = (self.pure(plain), self.pure(inverted))
                             && let (Some((Or, ab)), Some((Or, inv))) = (self.pure(p[0]), self.pure(q[0]))
                             && let (Some((Not, a)), Some((Not, b_inv))) = (self.pure(inv[0]), self.pure(inv[1]))
-                            && (ab == [a[0], b_inv[0]] || ab == [b_inv[0], a[0]]) {
+                            && (ab == [a[0], b_inv[0]] || ab == [b_inv[0], a[0]])
+                        {
                             return Ok(Some(self.emit(b, Xor, ab.to_vec())?));
                         }
                     }
@@ -269,6 +338,7 @@ impl MirFunction {
                         Extract { offset: start, .. } => {
                             return Ok(Some(self.emit(b, Extract { offset: start + offset, bits: *bits }, vec![a[0]])?));
                         }
+                        ZExt(_) if *offset == 0 && *bits > self.bits(a[0]) => return Ok(Some(self.emit(b, ZExt(*bits), vec![a[0]])?)),
                         ZExt(_) | SExt(_) if offset + bits <= self.bits(a[0]) => return Ok(Some(self.emit(b, op.clone(), vec![a[0]])?)),
                         ZExt(_) if *offset >= self.bits(a[0]) => return Ok(Some(self.constant(BitConst::zero(*bits)))),
                         Concat => {
@@ -395,7 +465,10 @@ impl MirFunction {
                     let i = self.insts[inst.0].as_ref().ok_or("使用已删除定义")?;
                     match &i.kind {
                         InstKind::Pure { args, .. } => todo.extend(args),
-                        InstKind::Effect {state,args,..} => {todo.push(*state);todo.extend(args);}
+                        InstKind::Effect { state, args, .. } => {
+                            todo.push(*state);
+                            todo.extend(args);
+                        }
                         InstKind::Phi { incoming } => todo.extend(incoming.iter().map(|(_, v)| v)),
                     }
                 }
@@ -428,9 +501,9 @@ impl MirFunction {
                     return Err("纯值依赖成环".into());
                 }
                 let deps = match &f.insts[id.0].as_ref().unwrap().kind {
-                    InstKind::Pure{args,..}=>args.clone(),
-                    InstKind::Effect{args,state,..}=>std::iter::once(*state).chain(args.iter().copied()).collect(),
-                    InstKind::Phi{..}=>unreachable!(),
+                    InstKind::Pure { args, .. } => args.clone(),
+                    InstKind::Effect { args, state, .. } => std::iter::once(*state).chain(args.iter().copied()).collect(),
+                    InstKind::Phi { .. } => unreachable!(),
                 };
                 {
                     for v in deps {

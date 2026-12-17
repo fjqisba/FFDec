@@ -1,6 +1,8 @@
 //! 自研中层：稳定 ID、显式边 PHI 和状态链。机器来源不参与节点身份。
 use crate::pcode::Result;
+mod dataflow;
 mod import;
+mod indirect;
 mod interpret;
 mod passes;
 mod text;
